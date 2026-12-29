@@ -164,14 +164,14 @@ def apply_rir_and_bleed(
         return x.clone()
 
     if rir is not None and wet_mix > 0.0:
-        k = rir.to(torch.float32).to(x.device).view(1, 1, -1)
+        k = rir.to(device=x.device, dtype=torch.float32).view(1, 1, -1)
         conv = F.conv1d(x.view(1, 1, -1), k.flip(-1), padding=k.shape[-1] - 1).view(-1)[:n]
         x = (1.0 - wet_mix) * x + wet_mix * conv
 
     rms_vox = torch.sqrt((x ** 2).mean().clamp_min(1e-10))
 
     if bgm is not None and bleed_snr_db < 80.0:
-        b = bgm.to(torch.float32).to(x.device)
+        b = bgm.to(device=x.device, dtype=torch.float32)
         if b.ndim == 2:
             b = b.mean(dim=0)
         if b.shape[0] < n:
@@ -192,6 +192,29 @@ def apply_rir_and_bleed(
     return torch.nan_to_num(x / peak, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def decode_fcpe_probs(
+    probs: torch.Tensor,
+    cent_table: torch.Tensor,
+    threshold: float = 0.006,
+    f0_min: float = 55.0,
+    f0_max: float = 1760.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact 9-bin local-argmax FCPE decoder returning `(f0_hz, continuous_peak_conf)`."""
+    b, t, d = probs.shape
+    ci = cent_table[None, None, :].to(device=probs.device, dtype=probs.dtype).expand(b, t, d)
+    conf, idx = torch.max(probs, dim=-1, keepdim=True)  # [B, T, 1]
+    offsets = torch.arange(-4, 5, device=probs.device, dtype=torch.long)
+    loc_idx = (idx + offsets).clamp(0, d - 1)
+    ci_l = torch.gather(ci, -1, loc_idx)
+    p_l = torch.gather(probs, -1, loc_idx)
+    cents = (ci_l * p_l).sum(dim=-1) / p_l.sum(dim=-1).clamp_min(1e-12)
+    f0_hz = 10.0 * torch.pow(2.0, cents / 1200.0)
+    conf_2d = conf.squeeze(-1).clamp(0.0, 1.0)
+    valid = (conf_2d > float(threshold)) & (f0_hz >= float(f0_min)) & (f0_hz <= float(f0_max))
+    f0_out = torch.where(valid, f0_hz, torch.zeros_like(f0_hz))
+    return f0_out.to(torch.float32), conf_2d.to(torch.float32)
+
+
 class WaveformPitchCorruptor:
     """Layer 3 acoustic observation loop: warp 48 kHz vocal, add RIR/bleed, re-track F0."""
 
@@ -200,13 +223,23 @@ class WaveformPitchCorruptor:
         sample_rate: int = 48000,
         hop_length: int = 480,
         use_fcpe: bool = False,
-        device: str = "cpu",
+        device: str | None = None,
+        fcpe_threshold: float = 0.006,
+        f0_min: float = 55.0,
+        f0_max: float = 1760.0,
     ) -> None:
         self.sample_rate = sample_rate
         self.hop_length = hop_length
         self.use_fcpe = use_fcpe
-        self.device = device
+        if device is None:
+            self.device = "cuda" if (use_fcpe and torch.cuda.is_available()) else "cpu"
+        else:
+            self.device = device
+        self.fcpe_threshold = float(fcpe_threshold)
+        self.f0_min = float(f0_min)
+        self.f0_max = float(f0_max)
         self._fcpe_model = None
+        self._resampler_16k = None
 
     def _get_fcpe(self):
         if self._fcpe_model is None:
@@ -215,36 +248,81 @@ class WaveformPitchCorruptor:
             self._fcpe_model = torchfcpe.spawn_bundled_infer_model(device=self.device)
         return self._fcpe_model
 
+    def _get_resampler_16k(self):
+        if self._resampler_16k is None:
+            import torchaudio
+
+            self._resampler_16k = torchaudio.transforms.Resample(
+                orig_freq=self.sample_rate, new_freq=16000
+            ).to(self.device)
+        return self._resampler_16k
+
+    @torch.no_grad()
+    def track_f0_batch(
+        self, waveforms_48k: torch.Tensor, target_frames: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Batched F0 & continuous peak-confidence tracking at 100 Hz.
+
+        Args:
+            waveforms_48k: `[B, N]` (or `[N]`) float32 mono waveform(s).
+            target_frames: Exact desired output frame count `T`.
+
+        Returns:
+            `(f0_hz_cpu [B, T], conf_cpu [B, T])` float32 tensors on CPU.
+        """
+        wavs = waveforms_48k.to(torch.float32)
+        if wavs.ndim == 1:
+            wavs = wavs.unsqueeze(0)
+        elif wavs.ndim == 3:
+            wavs = wavs.mean(dim=1)
+        bsz = wavs.shape[0]
+        if target_frames <= 0 or bsz == 0:
+            return (
+                torch.zeros((bsz, max(0, target_frames)), dtype=torch.float32),
+                torch.zeros((bsz, max(0, target_frames)), dtype=torch.float32),
+            )
+
+        if self.use_fcpe:
+            bundled = self._get_fcpe()
+            wav_dev = wavs.to(self.device, non_blocking=True)
+            if self.sample_rate != 16000:
+                wav_16k = self._get_resampler_16k()(wav_dev)
+            else:
+                wav_16k = wav_dev
+            mel = bundled.wav2mel(wav_16k.unsqueeze(-1), sample_rate=16000)
+            probs = bundled.model(mel)
+            f0_b, conf_b = decode_fcpe_probs(
+                probs,
+                bundled.model.cent_table,
+                threshold=self.fcpe_threshold,
+                f0_min=self.f0_min,
+                f0_max=self.f0_max,
+            )
+            if f0_b.shape[1] != target_frames:
+                f0_b = F.interpolate(
+                    f0_b.unsqueeze(1), size=target_frames, mode="nearest"
+                ).squeeze(1)
+                conf_b = F.interpolate(
+                    conf_b.unsqueeze(1), size=target_frames, mode="linear", align_corners=False
+                ).squeeze(1)
+            return f0_b.detach().cpu(), conf_b.detach().cpu()
+
+        f0_list = []
+        conf_list = []
+        for i in range(bsz):
+            f_i, c_i = _autocorr_f0_100hz(
+                wavs[i], self.sample_rate, self.hop_length, target_frames
+            )
+            f0_list.append(f_i)
+            conf_list.append(c_i)
+        return torch.stack(f0_list, dim=0), torch.stack(conf_list, dim=0)
+
     def track_f0(
         self, waveform: torch.Tensor, target_frames: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Re-track F0 and confidence at 100 Hz using torchfcpe (or autocorrelation fallback)."""
-        if self.use_fcpe:
-            model = self._get_fcpe()
-            # torchfcpe expects 16 kHz [1, N, 1]
-            wav = waveform.to(torch.float32).to(self.device)
-            if self.sample_rate != 16000:
-                import torchaudio
-
-                wav_16k = torchaudio.functional.resample(wav, self.sample_rate, 16000)
-            else:
-                wav_16k = wav
-            with torch.no_grad():
-                f0 = model.infer(
-                    wav_16k.unsqueeze(0).unsqueeze(-1),
-                    sr=16000,
-                    decoder_mode="local_argmax",
-                    threshold=0.006,
-                    f0_min=55.0,
-                    f0_max=1760.0,
-                    interp_uv=False,
-                    output_interp_target_length=target_frames,
-                )
-            f0_1d = f0.squeeze().detach().cpu().to(torch.float32)
-            conf = (f0_1d > 0.0).to(torch.float32) * 0.92
-            return f0_1d, conf
-
-        return _autocorr_f0_100hz(waveform, self.sample_rate, self.hop_length, target_frames)
+        """Re-track F0 and continuous peak confidence at 100 Hz for one waveform."""
+        f0_b, conf_b = self.track_f0_batch(waveform, target_frames)
+        return f0_b[0], conf_b[0]
 
     def corrupt_and_observe(
         self,
@@ -257,23 +335,32 @@ class WaveformPitchCorruptor:
         rt60_s: float = 0.22,
         seed: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(corrupted_wav_48k, observed_f0_hz, observed_conf)`."""
+        """Return `(corrupted_wav_48k_cpu, observed_f0_hz_cpu, observed_conf_cpu)`."""
+        dev = torch.device(self.device)
+        vox = vocal_48k.to(device=dev, dtype=torch.float32)
+        curve = cents_curve_100hz.to(device=dev, dtype=torch.float32)
+        bgm_dev = bgm_48k.to(device=dev, dtype=torch.float32) if bgm_48k is not None else None
+
         warped = warp_waveform_pitch_timevarying(
-            vocal_48k, cents_curve_100hz, self.sample_rate, self.hop_length
+            vox, curve, self.sample_rate, self.hop_length
         )
-        rir = synthesize_rir(self.sample_rate, rt60_s=rt60_s, seed=seed) if wet_mix > 0 else None
+        rir = (
+            synthesize_rir(self.sample_rate, rt60_s=rt60_s, seed=seed).to(dev)
+            if wet_mix > 0
+            else None
+        )
         degraded = apply_rir_and_bleed(
             warped,
-            bgm=bgm_48k,
+            bgm=bgm_dev,
             rir=rir,
             wet_mix=wet_mix,
             bleed_snr_db=bleed_snr_db,
             noise_snr_db=noise_snr_db,
             seed=seed,
         )
-        target_frames = cents_curve_100hz.shape[0]
+        target_frames = int(cents_curve_100hz.shape[0])
         f0_obs, conf_obs = self.track_f0(degraded, target_frames)
-        return degraded, f0_obs, conf_obs
+        return degraded.detach().cpu(), f0_obs, conf_obs
 
 
 def _autocorr_f0_100hz(

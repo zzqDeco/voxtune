@@ -381,3 +381,188 @@ def test_mini_train_pipeline_smoke(tmp_path: Path):
     assert (tmp_path / "run" / "best.pt").exists()
     assert (tmp_path / "run" / "stage2_last.pt").exists()
     assert len(summary["history"]) == 2
+
+
+def test_parse_gtsinger_notes_uses_ph_durs_and_splits_words_and_melisma():
+    from voxtune.streaming_sources import parse_gtsinger_notes
+
+    entry = {
+        "ph": ["l_zh", "i_zh", "b_zh", "ie_zh", "m_zh", "ei_zh", "ei_zh", "<AP>", "n_zh", "i_zh"],
+        "ph_durs": [0.10, 0.30, 0.15, 0.25, 0.10, 0.20, 0.30, 0.40, 0.15, 0.25],
+        # Deliberately inflated ep_notedurs repeating note durations per phoneme
+        "ep_notedurs": [0.80, 0.80, 0.80, 0.80, 0.60, 0.60, 0.60, 0.40, 0.40, 0.40],
+        "ep_pitches": [60, 60, 60, 60, 62, 62, 64, 0, 64, 64],
+        "ph2words": [0, 0, 1, 1, 2, 2, 2, 3, 4, 4],
+    }
+    notes = parse_gtsinger_notes(entry, n_frames=300)
+    # Expected:
+    # word 0 (0.00-0.40s): 60
+    # word 1 (0.40-0.80s): 60 (split from word 0 despite identical pitch!)
+    # word 2 (0.80-1.10s): 62
+    # word 2 (1.10-1.40s): 64 (intra-word melisma split!)
+    # <AP>   (1.40-1.80s): silence skipped
+    # word 4 (1.80-2.20s): 64
+    assert [(n.start_frame, n.end_frame, n.pitch_midi) for n in notes] == [
+        (0, 40, 60.0),
+        (40, 80, 60.0),
+        (80, 110, 62.0),
+        (110, 140, 64.0),
+        (180, 220, 64.0),
+    ]
+
+
+def test_multitrack_pt_miner_and_purity_router(tmp_path: Path):
+    from voxtune.acoustic_loop import WaveformPitchCorruptor
+    from voxtune.residual_bank import RealResidualBank
+    from voxtune.streaming_sources import (
+        TarPackSyncer,
+        mine_multitrack_pt_shards,
+        score_vocal_intonation_purity,
+        segment_notes_from_f0,
+    )
+
+    sr = 48000
+    dur_s = 2.0
+    n = int(sr * dur_s)
+    t = torch.arange(n, dtype=torch.float32) / float(sr)
+    # In-tune A4 (440 Hz) vocal & matching A4 bgm
+    voc_pure = 0.5 * torch.sin(2.0 * math.pi * 440.0 * t)
+    # Detuned vocal (~45 cents sharp above A4)
+    voc_detuned = 0.5 * torch.sin(2.0 * math.pi * (440.0 * 2.0 ** (0.45 / 12.0)) * t)
+    bgm_a = 0.4 * torch.sin(2.0 * math.pi * 220.0 * t)
+
+    def _i16(x: torch.Tensor) -> torch.Tensor:
+        return (x.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16).unsqueeze(0).expand(2, -1).contiguous()
+
+    # Check segmentation and purity scoring directly
+    midi_pure = np.full(200, 69.0, dtype=np.float32)
+    vm = np.ones(200, dtype=np.float32)
+    segs = segment_notes_from_f0(midi_pure, vm)
+    assert len(segs) >= 1 and segs[0].pitch_midi == pytest.approx(69.0)
+    chroma_a = np.zeros((200, 12), dtype=np.float32)
+    chroma_a[:, [9, 1, 4]] = 1.0
+    p_good = score_vocal_intonation_purity(midi_pure, vm, chroma_a)
+    p_bad = score_vocal_intonation_purity(midi_pure + 0.45, vm, chroma_a)
+    assert p_good["median_off_scale_cents"] < 1.0
+    assert p_bad["median_off_scale_cents"] > 20.0
+
+    shards_dir = tmp_path / "mt_shards"
+    shards_dir.mkdir()
+    torch.save(
+        {
+            "windows": [
+                {"track_uid": "gtsinger/zh/abc", "source_tier": "studio_fx", "is_true_stem": 0, "voc_df3_i16": _i16(voc_pure), "bgm_i16": _i16(bgm_a)},
+                {"track_uid": "musdb/train/001", "source_tier": "true_stem", "is_true_stem": 1, "voc_df3_i16": _i16(voc_pure), "bgm_i16": _i16(bgm_a)},
+                {"track_uid": "pseudo/song_pure", "source_tier": "pseudo_stereo", "is_true_stem": 0, "voc_df3_i16": _i16(voc_pure), "bgm_i16": _i16(bgm_a)},
+                {"track_uid": "pseudo/song_detuned", "source_tier": "pseudo_stereo", "is_true_stem": 0, "voc_df3_i16": _i16(voc_detuned), "bgm_i16": _i16(bgm_a)},
+            ]
+        },
+        shards_dir / "shard_0000.pt",
+    )
+
+    out_dir = tmp_path / "corpus"
+    backup_dir = tmp_path / "backup"
+    syncer = TarPackSyncer(out_dir, backup_dir=backup_dir, pack_size=10)
+    corruptor = WaveformPitchCorruptor(sr, 480, use_fcpe=False, device="cpu")
+    bank = RealResidualBank()
+    stats = mine_multitrack_pt_shards(
+        out_dir,
+        corruptor,
+        bank,
+        syncer,
+        pt_shards_dirs=[shards_dir],
+        exclude_uid_prefixes=("gtsinger/",),
+        batch_size=4,
+        seed=7,
+    )
+    syncer.flush_all()
+
+    assert stats["excluded_prefix"] == 1
+    assert stats["stage1_train"] + stats["stage1_val"] >= 2
+    assert stats["stage2_anchors"] + stats["studio_clean_eval"] >= 1
+    assert stats["pseudo_stage2"] == 1
+
+    # Verify TarPackSyncer round-trip restore into a clean directory
+    restore_dir = tmp_path / "restored"
+    syncer2 = TarPackSyncer(restore_dir, backup_dir=backup_dir, pack_size=10)
+    restored = syncer2.restore_from_backup()
+    assert sum(restored.values()) >= 3
+    assert len(syncer2.done_ids) >= 3
+
+
+def test_control_conditioned_delta_target_and_harm_gate(tmp_path: Path):
+    from voxtune.dataset import compute_control_conditioned_delta_target
+
+    t = 200
+    xs = torch.arange(t, dtype=torch.float32) / 100.0
+    center = torch.full((t,), 60.0)
+    # Target has slow scoop (+0.4 st decaying) + 5.5 Hz vibrato (±0.25 st)
+    scoop = 0.40 * torch.exp(-xs / 0.40)
+    vib = 0.25 * torch.sin(2.0 * math.pi * 5.5 * xs)
+    tgt = center + scoop + vib
+    raw = torch.full((t,), 60.0)
+    voiced = torch.ones(t)
+    reg = torch.full((t,), 0.8)  # above singer P75
+    sib = torch.zeros(t)
+
+    d_zero = compute_control_conditioned_delta_target(
+        raw, tgt, center, voiced, reg, sib, torch.tensor([0.0, 0.5, 1.0, 0.5])
+    )
+    assert torch.all(d_zero == 0.0)
+
+    d_expr = compute_control_conditioned_delta_target(
+        raw, tgt, center, voiced, reg, sib, torch.tensor([1.0, 0.35, 0.5, 1.0])
+    )
+    d_snap = compute_control_conditioned_delta_target(
+        raw, tgt, center, voiced, reg, sib, torch.tensor([1.0, 1.0, 0.5, 0.0])
+    )
+    # Expressive mode preserves vibrato swing; hard snap flattens it
+    assert float(d_expr[50:].std().item()) > float(d_snap[50:].std().item()) * 2.0
+
+    # High-note support modulates magnitude above singer P75
+    d_hi_lo = compute_control_conditioned_delta_target(
+        raw - 0.5, tgt, center, voiced, reg, sib, torch.tensor([0.8, 0.35, 0.0, 1.0])
+    )
+    d_hi_up = compute_control_conditioned_delta_target(
+        raw - 0.5, tgt, center, voiced, reg, sib, torch.tensor([0.8, 0.35, 1.0, 1.0])
+    )
+    assert float(d_hi_up.abs().mean().item()) > float(d_hi_lo.abs().mean().item())
+
+
+def test_colab_ops_pack_and_passive_wait(tmp_path: Path):
+    from voxtune.colab_ops import pack_source_archive, wait_for_local_files
+
+    repo_root = Path(__file__).resolve().parents[1]
+    tar_p = tmp_path / "src.tar.gz"
+    meta = pack_source_archive(repo_root, tar_p)
+    assert meta["file_count"] >= 10
+    assert meta["size_bytes"] > 1000
+    assert len(meta["sha256"]) == 64
+
+    wait_a = tmp_path / "done_a.json"
+    wait_b = tmp_path / "done_b.md"
+    calls = {"colab": 0, "polls": 0}
+
+    def _sleep(_s: float) -> None:
+        calls["polls"] += 1
+        if calls["polls"] == 2:
+            wait_a.write_text("{" + '"ok": true, ' + '"pad": "' + "x" * 60 + '"}', encoding="utf-8")
+            wait_b.write_text("# report\n" + "y" * 60 + "\n", encoding="utf-8")
+
+    def _no_colab(*_a, **_kw) -> bool:
+        calls["colab"] += 1
+        return False
+
+    ok = wait_for_local_files(
+        [wait_a, wait_b],
+        poll_sec=0.01,
+        upstream_pid=99999,
+        sleep_fn=_sleep,
+        pid_alive_fn=lambda _p: True,
+        session_alive_fn=_no_colab,
+        remote_flag_fn=_no_colab,
+        logger=lambda _m: None,
+    )
+    assert ok is True
+    assert calls["colab"] == 0, "Passive wait must make zero colab CLI calls while upstream is alive!"
+

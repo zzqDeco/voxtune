@@ -76,6 +76,67 @@ def build_boundary_and_center_targets(
     return bounds, centers
 
 
+def _smooth_1d_hann(x: torch.Tensor, win_len: int = 25) -> torch.Tensor:
+    """Zero-phase Hann low-pass smoother for separating glide vs vibrato."""
+    t = int(x.shape[0])
+    if t < 3:
+        return x
+    k = min(win_len | 1, t if t % 2 == 1 else t - 1)
+    if k < 3:
+        return x
+    pad = k // 2
+    win = torch.hann_window(k, dtype=x.dtype, device=x.device)
+    win = (win / win.sum().clamp_min(1e-8)).view(1, 1, k)
+    padded = torch.nn.functional.pad(x.view(1, 1, t), (pad, pad), mode="replicate")
+    return torch.nn.functional.conv1d(padded, win).view(t)
+
+
+def compute_control_conditioned_delta_target(
+    raw_midi_t: torch.Tensor,
+    tgt_midi_t: torch.Tensor,
+    center_t: torch.Tensor,
+    voiced_t: torch.Tensor,
+    register_rel: torch.Tensor,
+    sibilant_prob: torch.Tensor,
+    controls: torch.Tensor,
+    *,
+    is_identity: bool = False,
+) -> torch.Tensor:
+    """Compute target delta_cents conditioned on `[amount, speed, high_support, vib_preserve]`."""
+    pitch_amount = float(controls[0].item())
+    pitch_speed = float(controls[1].item())
+    high_support = float(controls[2].item())
+    vib_preserve = float(controls[3].item())
+    both_voiced = (raw_midi_t > 0.0) & (tgt_midi_t > 0.0) & (voiced_t > 0.5)
+    if is_identity or pitch_amount <= 0.0:
+        return torch.zeros_like(raw_midi_t)
+
+    # Decompose contour into slow glide (scoop/portamento) vs fast vibrato/micro-inflection.
+    has_center = both_voiced & (center_t > 0.0)
+    resid_from_center = torch.where(has_center, tgt_midi_t - center_t, torch.zeros_like(tgt_midi_t))
+    glide_st = _smooth_1d_hann(resid_from_center, win_len=25)
+    vib_st = resid_from_center - glide_st
+
+    smooth_tgt = _smooth_1d_hann(tgt_midi_t, win_len=25)
+    vib_no_center = torch.where(both_voiced, tgt_midi_t - smooth_tgt, torch.zeros_like(tgt_midi_t))
+
+    glide_keep = 1.0 - 0.80 * max(0.0, (pitch_speed - 0.35) / 0.65)
+    eff_with_center = center_t + glide_keep * glide_st + vib_preserve * vib_st
+    eff_without_center = smooth_tgt + vib_preserve * vib_no_center
+    eff_tgt_midi = torch.where(has_center, eff_with_center, eff_without_center)
+
+    reg_pos = register_rel.clamp(0.0, 1.0)
+    eff_amount = torch.clamp(
+        pitch_amount * (1.0 + 0.35 * (high_support - 0.5) * reg_pos), 0.0, 1.0
+    )
+    delta_target = torch.where(
+        both_voiced,
+        ((eff_tgt_midi - raw_midi_t) * 100.0).clamp(-300.0, 300.0),
+        torch.zeros_like(raw_midi_t),
+    )
+    return delta_target * eff_amount * (1.0 - 0.85 * sibilant_prob)
+
+
 def _crop_or_pad_1d(arr: np.ndarray, start: int, length: int) -> np.ndarray:
     end = start + length
     if arr.shape[0] >= end:
@@ -183,13 +244,24 @@ class VoxTuneShardDataset(Dataset):
 
         # Sample controls [pitch_amount, pitch_speed, high_note_support, vibrato_preserve].
         if self.is_train:
-            pitch_amount = self.rng.choice([1.0, 1.0, 0.85, 0.65, 0.4, 0.0])
-            pitch_speed = self.rng.uniform(0.2, 1.0)
-            high_support = self.rng.uniform(0.0, 1.0)
-            vib_preserve = self.rng.uniform(0.0, 1.0)
+            r_mode = self.rng.random()
+            if r_mode < 0.35:
+                pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.35, 0.5, 1.0
+            elif r_mode < 0.50:
+                pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 1.0, 0.5, 0.0
+            elif r_mode < 0.60:
+                pitch_amount = 0.0
+                pitch_speed = self.rng.uniform(0.0, 1.0)
+                high_support = self.rng.uniform(0.0, 1.0)
+                vib_preserve = self.rng.uniform(0.0, 1.0)
+            else:
+                pitch_amount = self.rng.uniform(0.35, 1.0)
+                pitch_speed = self.rng.uniform(0.1, 1.0)
+                high_support = self.rng.uniform(0.0, 1.0)
+                vib_preserve = self.rng.uniform(0.0, 1.0)
             ref_drop = self.rng.random() < self.ref_dropout_prob
         else:
-            pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.7, 0.5, 0.7
+            pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.35, 0.5, 1.0
             ref_drop = False
 
         controls = torch.tensor(
@@ -211,20 +283,19 @@ class VoxTuneShardDataset(Dataset):
         raw_midi_t = hz_to_midi(torch.from_numpy(raw_f0))
         tgt_midi_t = hz_to_midi(torch.from_numpy(target_f0))
         voiced_t = feats[:, IDX_VOICED_MASK]
-        both_voiced = (raw_midi_t > 0.0) & (tgt_midi_t > 0.0) & (voiced_t > 0.5)
-
-        if is_identity:
-            delta_target = torch.zeros(self.window_frames, dtype=torch.float32)
-        else:
-            delta_target = torch.where(
-                both_voiced,
-                ((tgt_midi_t - raw_midi_t) * 100.0).clamp(-300.0, 300.0),
-                torch.zeros_like(raw_midi_t),
-            )
-        # Scale ground-truth correction by pitch_amount and sibilant attenuation
-        delta_target = delta_target * pitch_amount * (1.0 - 0.85 * feats[:, 9])
-
         center_t = torch.from_numpy(center_midi)
+
+        delta_target = compute_control_conditioned_delta_target(
+            raw_midi_t=raw_midi_t,
+            tgt_midi_t=tgt_midi_t,
+            center_t=center_t,
+            voiced_t=voiced_t,
+            register_rel=feats[:, 1],
+            sibilant_prob=feats[:, 9],
+            controls=controls,
+            is_identity=is_identity,
+        )
+
         center_valid = (center_t > 0.0) & (raw_midi_t > 0.0) & (voiced_t > 0.5)
         center_delta = torch.where(
             center_valid,
@@ -413,6 +484,30 @@ def load_vocadito_benchmark(
             }
         )
     return items
+
+
+def load_studio_clean_eval_shards(clean_dir: str | Path) -> list[dict[str, Any]]:
+    """Load clean uncorrupted studio `.npz` tracks for the `< 4.0 cents` Zero-Harm Gate."""
+    root = Path(clean_dir)
+    if not root.is_dir():
+        return []
+    tracks: list[dict[str, Any]] = []
+    for npz_p in sorted(root.glob("*.npz")):
+        try:
+            data = np.load(npz_p, allow_pickle=False)
+            tracks.append(
+                {
+                    "track_id": npz_p.stem,
+                    "f0_hz": torch.from_numpy(data["raw_f0_hz"].astype(np.float32)),
+                    "conf": torch.from_numpy(data["fcpe_conf"].astype(np.float32)),
+                    "bgm_chroma": torch.from_numpy(data["bgm_chroma"].astype(np.float32)),
+                    "log_rms_norm": torch.from_numpy(data["log_rms_norm"].astype(np.float32)),
+                    "sibilant_prob": torch.from_numpy(data["sibilant_prob"].astype(np.float32)),
+                }
+            )
+        except Exception:
+            continue
+    return tracks
 
 
 def generate_synthetic_shard(

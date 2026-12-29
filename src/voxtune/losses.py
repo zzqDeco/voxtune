@@ -266,12 +266,23 @@ class Stage2UnpairedLoss(nn.Module):
         # 5. Mild sparsity regularizer on note boundary probs
         l_bnd_reg = (bnd1 ** 2).mean()
 
+        # 6. Temporal smoothness & excursion penalty to prevent triad-snapping passing tones
+        if delta1.shape[1] >= 2:
+            m1 = vm[:, 1:] * vm[:, :-1]
+            dp1 = delta1[:, 1:] - delta1[:, :-1]
+            l_smooth = _masked_huber(dp1, torch.zeros_like(dp1), m1, delta=5.0)
+        else:
+            l_smooth = delta1.new_tensor(0.0)
+        l_excursion = (F.relu(delta1.abs() - 135.0) * vm).sum() / vm.sum().clamp_min(1.0)
+
         total = (
             self.cfg.chroma_weight * l_chroma
             + self.cfg.micro_expr_weight * l_micro
             + self.cfg.idempotency_weight * l_idem
             + self.cfg.identity_harm_weight * l_id
             + self.cfg.boundary_reg_weight * l_bnd_reg
+            + 0.15 * l_smooth
+            + 0.25 * l_excursion
         )
         metrics = {
             "total": float(total.detach().item()),
@@ -280,5 +291,7 @@ class Stage2UnpairedLoss(nn.Module):
             "idempotency": float(l_idem.detach().item()),
             "identity_harm": float(l_id.detach().item()),
             "boundary_reg": float(l_bnd_reg.detach().item()),
+            "smooth": float(l_smooth.detach().item()),
+            "excursion": float(l_excursion.detach().item()),
         }
         return total, metrics
