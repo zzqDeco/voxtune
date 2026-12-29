@@ -676,3 +676,22 @@ def test_losses_safe_under_amp_autocast() -> None:
     assert len(grads) > 0
     assert all(torch.isfinite(g).all() for g in grads)
 
+
+def test_parse_vocadito_notes_csv_zenodo_column_order(tmp_path: Path) -> None:
+    """Support both Zenodo vocadito `(start, pitch_hz, duration)` and `(start, duration, pitch_hz)`."""
+    from voxtune.residual_bank import parse_vocadito_notes_csv
+
+    zenodo_csv = tmp_path / "zenodo_notes.csv"
+    zenodo_csv.write_text("0.3657,261.6256,0.4528\n", encoding="utf-8")
+    n1 = parse_vocadito_notes_csv(zenodo_csv)
+    assert len(n1) == 1
+    assert n1[0].start_frame == 37
+    assert n1[0].end_frame == 82
+    assert abs(n1[0].pitch_midi - 60.0) < 0.01
+
+    alt_csv = tmp_path / "alt_notes.csv"
+    alt_csv.write_text("0.3657,0.4528,261.6256\n", encoding="utf-8")
+    n2 = parse_vocadito_notes_csv(alt_csv)
+    assert len(n2) == 1
+    assert n2[0] == n1[0]
+

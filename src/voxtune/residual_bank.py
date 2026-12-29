@@ -246,7 +246,7 @@ class RealResidualBank:
 
 
 def parse_vocadito_notes_csv(csv_path: str | Path, frame_rate_hz: float = 100.0) -> list[NoteSegment]:
-    """Parse vocadito note annotation CSV (`start_time,duration,pitch_hz`)."""
+    """Parse vocadito note annotation CSV (`start_time,pitch_hz,duration` or `start_time,duration,pitch_hz`)."""
     notes: list[NoteSegment] = []
     with Path(csv_path).open("r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -255,10 +255,14 @@ def parse_vocadito_notes_csv(csv_path: str | Path, frame_rate_hz: float = 100.0)
                 continue
             try:
                 start_s = float(row[0])
-                dur_s = float(row[1])
-                pitch_hz = float(row[2])
+                c1 = float(row[1])
+                c2 = float(row[2])
             except ValueError:
                 continue
+            if c1 >= 40.0 and c2 < 40.0:
+                pitch_hz, dur_s = c1, c2
+            else:
+                dur_s, pitch_hz = c1, c2
             if pitch_hz <= 0.0 or dur_s <= 0.0:
                 continue
             midi = 69.0 + 12.0 * np.log2(pitch_hz / 440.0)

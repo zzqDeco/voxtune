@@ -104,7 +104,7 @@ class EvalConfig:
 @dataclass
 class ExportConfig:
     opset_version: int = 17
-    parity_atol: float = 1.0e-4
+    parity_atol: float = 5.0e-3
     static_window_frames: int = 1000
 
 

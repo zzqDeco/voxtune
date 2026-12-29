@@ -42,6 +42,7 @@ def main() -> int:
     parser.add_argument("--exclude-uid-prefix", action="append", default=["gtsinger/"])
     parser.add_argument("--max-gtsinger-utterances", type=int, default=1600)
     parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--force-rebuild-corpus", action="store_true")
     parser.add_argument("--done-flag", type=Path, default=Path("/content/ALL_DONE_VOXTUNE_V1"))
     args = parser.parse_args()
 
@@ -82,8 +83,23 @@ def main() -> int:
     if drive_packs is not None:
         build_cmd.extend(["--drive-backup-dir", str(drive_packs)])
 
-    print(f"[voxtune-pipeline] step 1/2: {' '.join(build_cmd)}", flush=True)
-    subprocess.check_call(build_cmd, cwd=str(repo), env=env)
+    corpus_ready = (
+        not args.force_rebuild_corpus
+        and (args.corpus_dir / "manifest.json").is_file()
+        and _find_vocadito_dir(args.corpus_dir / "vocadito_raw") is not None
+        and (args.corpus_dir / "stage1_train").is_dir()
+        and any((args.corpus_dir / "stage1_train").glob("*.npz"))
+        and (args.corpus_dir / "stage2").is_dir()
+        and any((args.corpus_dir / "stage2").glob("*.npz"))
+    )
+    if corpus_ready:
+        print(
+            f"[voxtune-pipeline] step 1/2: corpus already built at {args.corpus_dir}, skipping rebuild.",
+            flush=True,
+        )
+    else:
+        print(f"[voxtune-pipeline] step 1/2: {' '.join(build_cmd)}", flush=True)
+        subprocess.check_call(build_cmd, cwd=str(repo), env=env)
 
     voc_dir = _find_vocadito_dir(args.corpus_dir / "vocadito_raw")
     train_cmd = [

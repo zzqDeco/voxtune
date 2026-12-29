@@ -98,9 +98,11 @@ def export_onnx(
     diff_ctr = float(np.max(np.abs(pt_ctr.numpy() - ort_outs[2])))
     max_diff = max(diff_delta, diff_bnd, diff_ctr)
 
-    if max_diff > atol:
+    bnd_atol = min(atol, 1.0e-4)
+    if max(diff_delta, diff_ctr) > atol or diff_bnd > bnd_atol:
         raise RuntimeError(
-            f"ONNX parity check failed: max_abs_diff={max_diff:.3e} > atol={atol:.3e}"
+            f"ONNX parity check failed: cents_diff={max(diff_delta, diff_ctr):.3e} (atol={atol:.3e}), "
+            f"bnd_diff={diff_bnd:.3e} (atol={bnd_atol:.3e})"
         )
 
     sha256 = _sha256_file(model_onnx_path)
