@@ -635,3 +635,44 @@ def test_colab_ops_log_marker_wait_and_interleave_cli(tmp_path: Path):
     assert parse_env_pairs(args.post_complete_env) == {"FOO": "bar"}
     assert parse_post_complete_argv(args.post_complete_exec_json) == ["echo", "resumed"]
 
+
+def test_losses_safe_under_amp_autocast() -> None:
+    """Stage1Loss and Stage2UnpairedLoss must run cleanly inside torch.amp.autocast."""
+    from voxtune.config import ModelConfig
+    from voxtune.features import CONTROLS_DIM, FEATURE_DIM, IDX_VOICED_MASK
+    from voxtune.losses import Stage1Loss, Stage2UnpairedLoss
+    from voxtune.model import build_model
+
+    torch.manual_seed(0)
+    mcfg = ModelConfig(d_model=32, n_convnext_blocks=2, convnext_dilations=[1, 2], n_attn_blocks=1, n_heads=2, head_dim=16)
+    model = build_model(mcfg)
+    s1 = Stage1Loss()
+    s2 = Stage2UnpairedLoss()
+
+    b, t = 2, 128
+    feats = torch.randn(b, t, FEATURE_DIM)
+    feats[:, :, IDX_VOICED_MASK] = 1.0
+    ctrls = torch.rand(b, CONTROLS_DIM)
+    dtgt = torch.randn(b, t) * 20.0
+    btgt = torch.zeros(b, t)
+    btgt[:, 32] = 1.0
+    ctgt = torch.randn(b, t) * 15.0
+    vm = torch.ones(b, t)
+    raw_midi = torch.full((b, t), 60.0)
+    chroma = torch.rand(b, t, 12)
+    is_id = torch.tensor([1.0, 0.0])
+
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+        d_pred, b_pred, c_pred = model(feats, ctrls)
+        loss1, m1 = s1(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
+        loss2, m2 = s2(model, feats, ctrls, raw_midi, chroma, vm, is_id)
+        total = loss1 + loss2
+
+    assert total.dtype == torch.float32
+    assert torch.isfinite(total)
+    assert np.isfinite(m1["boundary"]) and np.isfinite(m2["chroma"])
+    total.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert len(grads) > 0
+    assert all(torch.isfinite(g).all() for g in grads)
+

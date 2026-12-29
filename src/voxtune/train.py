@@ -203,7 +203,12 @@ def train_pipeline(
     n_params = count_parameters(model)
 
     use_amp = bool(cfg.training.amp and dev.type == "cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    amp_dtype = (
+        torch.bfloat16
+        if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
     ds_train = VoxTuneShardDataset(
         corpus_dir=corpus_dir,
@@ -317,7 +322,7 @@ def train_pipeline(
                 vm = batch["voiced_mask"].to(dev, non_blocking=pin)
 
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast(dev.type, enabled=use_amp):
+                with torch.amp.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
                     d_pred, b_pred, c_pred = model(feats, ctrls)
                     loss, metrics = s1_loss_fn(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
 
@@ -459,7 +464,7 @@ def train_pipeline(
                         r_vm = rb["voiced_mask"].to(dev, non_blocking=pin)
 
                         opt2.zero_grad(set_to_none=True)
-                        with torch.amp.autocast(dev.type, enabled=use_amp):
+                        with torch.amp.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
                             loss_s2, m_s2 = s2_loss_fn(model, feats, ctrls, raw_midi, chroma, vm, is_id)
                             rd, rb_p, rc_p = model(r_feats, r_ctrls)
                             loss_rep, _ = s1_loss_fn(rd, rb_p, rc_p, r_dtgt, r_btgt, r_ctgt, r_vm)
