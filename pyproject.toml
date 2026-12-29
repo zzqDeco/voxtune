@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voxtune"
+version = "0.1.0"
+description = "Chord- and Reference-Aware Neural Expressive Pitch Correction & Note Segmentation"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+authors = [{name = "VoxTune Contributors"}]
+dependencies = [
+    "torch>=2.2",
+    "torchaudio>=2.2",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "soundfile>=0.12",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+tracker = ["torchfcpe>=0.0.4"]
+export = ["onnx>=1.15", "onnxruntime>=1.17"]
+dev = ["pytest>=8.0"]
+all = ["torchfcpe>=0.0.4", "onnx>=1.15", "onnxruntime>=1.17", "pytest>=8.0"]
+
+[project.scripts]
+voxtune = "voxtune.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

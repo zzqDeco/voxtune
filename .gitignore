@@ -1,0 +1,34 @@
+# Python & venv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Runtime & data
+.runtime/
+data/
+checkpoints/
+runs/
+outputs/
+
+# Weights & audio artifacts
+*.pt
+*.pth
+*.onnx
+*.aimodel
+*.aimodelc
+*.aimodel*
+*.mlpackage/
+*.mlmodelc/
+*.safetensors
+*.wav
+*.flac
+*.mp3
+*.m4a
+
+# OS
+.DS_Store
