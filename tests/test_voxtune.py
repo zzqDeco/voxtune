@@ -566,3 +566,72 @@ def test_colab_ops_pack_and_passive_wait(tmp_path: Path):
     assert ok is True
     assert calls["colab"] == 0, "Passive wait must make zero colab CLI calls while upstream is alive!"
 
+
+def test_colab_ops_log_marker_wait_and_interleave_cli(tmp_path: Path):
+    from voxtune.colab_ops import (
+        build_arg_parser,
+        parse_download_specs,
+        parse_env_pairs,
+        parse_post_complete_argv,
+        wait_for_local_files,
+    )
+
+    log_f = tmp_path / "upstream.log"
+    log_f.write_text("stage1 running...\n", encoding="utf-8")
+    polls = {"n": 0, "colab": 0}
+
+    def _sleep(_s: float) -> None:
+        polls["n"] += 1
+        if polls["n"] == 2:
+            with log_f.open("a", encoding="utf-8") as fh:
+                fh.write("[stage] ready_for_interleave\n")
+
+    def _no_colab(*_a, **_kw) -> bool:
+        polls["colab"] += 1
+        return False
+
+    ok = wait_for_local_files(
+        [],
+        wait_log_file=log_f,
+        wait_log_markers=["[stage] ready_for_interleave"],
+        poll_sec=0.01,
+        upstream_pid=12345,
+        sleep_fn=_sleep,
+        pid_alive_fn=lambda _p: True,
+        session_alive_fn=_no_colab,
+        remote_flag_fn=_no_colab,
+        logger=lambda _m: None,
+    )
+    assert ok is True
+    assert polls["n"] == 2
+    assert polls["colab"] == 0
+
+    args = build_arg_parser().parse_args(
+        [
+            "queue-and-watch",
+            "--session",
+            "gpu0",
+            "--mirror-dir",
+            str(tmp_path),
+            "--wait-for-log-file",
+            str(log_f),
+            "--wait-for-log-marker",
+            "[stage] ready_for_interleave",
+            "--retire-remote-pid-file",
+            "/content/job.pid",
+            "--cleanup-remote-path",
+            "/content/tmp_stage",
+            "--pre-handoff-download",
+            f"content/a.pt:{tmp_path}/a.pt",
+            "--post-complete-env",
+            "FOO=bar",
+            "--post-complete-exec-json",
+            '["echo", "resumed"]',
+        ]
+    )
+    assert args.retire_remote_pid_file == "/content/job.pid"
+    assert args.cleanup_remote_path == ["/content/tmp_stage"]
+    assert parse_download_specs(args.pre_handoff_download) == [("content/a.pt", tmp_path / "a.pt")]
+    assert parse_env_pairs(args.post_complete_env) == {"FOO": "bar"}
+    assert parse_post_complete_argv(args.post_complete_exec_json) == ["echo", "resumed"]
+

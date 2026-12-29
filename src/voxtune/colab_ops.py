@@ -7,6 +7,7 @@ import argparse
 import datetime as dt
 import gzip
 import hashlib
+import json
 import os
 import queue
 import shutil
@@ -278,6 +279,8 @@ def _check_remote_flag_exists(colab_bin: str, session: str, remote_flag: str) ->
 def wait_for_local_files(
     wait_files: list[Path],
     *,
+    wait_log_file: Path | None = None,
+    wait_log_markers: list[str] | None = None,
     poll_sec: float = 30.0,
     min_bytes: int = 50,
     upstream_pid: int | None = None,
@@ -291,20 +294,38 @@ def wait_for_local_files(
     remote_flag_fn: Callable[[str, str, str], bool] = _check_remote_flag_exists,
     max_polls: int | None = None,
 ) -> bool:
-    """Passively wait on local files with ZERO `colab` CLI calls while upstream is alive."""
-    if not wait_files:
+    """Passively wait on local files and/or log markers with ZERO `colab` CLI calls."""
+    markers = [m for m in (wait_log_markers or []) if m]
+    if not wait_files and not (wait_log_file is not None and markers):
         return True
 
     poll_idx = 0
     while True:
         poll_idx += 1
-        ready = all(p.is_file() and p.stat().st_size > min_bytes for p in wait_files)
-        if ready:
-            logger(f"[queue] all {len(wait_files)} upstream completion file(s) detected on disk!")
+        files_ok = all(p.is_file() and p.stat().st_size > min_bytes for p in wait_files)
+        markers_ok = True
+        missing_markers: list[str] = []
+        if wait_log_file is not None and markers:
+            if wait_log_file.is_file():
+                try:
+                    txt = wait_log_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    txt = ""
+                missing_markers = [m for m in markers if m not in txt]
+                markers_ok = len(missing_markers) == 0
+            else:
+                missing_markers = list(markers)
+                markers_ok = False
+
+        if files_ok and markers_ok:
+            logger(
+                f"[queue] upstream trigger satisfied (files={len(wait_files)}, "
+                f"log_markers={len(markers)})!"
+            )
             return True
 
         if upstream_pid is not None and not pid_alive_fn(upstream_pid):
-            logger(f"[queue] upstream pid={upstream_pid} exited before all local files appeared.")
+            logger(f"[queue] upstream pid={upstream_pid} exited before trigger satisfied.")
             if colab_bin and session:
                 if not session_alive_fn(colab_bin, session):
                     logger(f"[queue] session '{session}' is gone; aborting handoff cleanly.")
@@ -315,15 +336,132 @@ def wait_for_local_files(
             return False
 
         if poll_idx == 1 or poll_idx % 20 == 0:
-            missing = [p.name for p in wait_files if not (p.is_file() and p.stat().st_size > min_bytes)]
+            missing_files = [
+                p.name for p in wait_files if not (p.is_file() and p.stat().st_size > min_bytes)
+            ]
             logger(
                 f"[queue] passive wait poll={poll_idx} (zero colab calls); "
-                f"upstream_pid={upstream_pid} waiting_for={missing}"
+                f"upstream_pid={upstream_pid} waiting_files={missing_files} "
+                f"waiting_markers={missing_markers}"
             )
 
         if max_polls is not None and poll_idx >= max_polls:
             return False
         sleep_fn(poll_sec)
+
+
+def retire_remote_pid_and_cleanup(
+    colab_bin: str,
+    session: str,
+    *,
+    remote_pid_file: str | None = None,
+    cleanup_remote_paths: list[str] | None = None,
+    logger: Callable[[str], None] = print,
+) -> bool:
+    """Stop a remote detached process group via its PID file and remove specified paths."""
+    clean_paths = [p for p in (cleanup_remote_paths or []) if p]
+    if not remote_pid_file and not clean_paths:
+        return True
+    snippet = (
+        "import os, shutil, signal, time\n"
+        "from pathlib import Path\n"
+        f"pid_file = {remote_pid_file!r}\n"
+        "if pid_file:\n"
+        "    pf = Path(pid_file)\n"
+        "    if pf.is_file():\n"
+        "        try:\n"
+        "            pid = int(pf.read_text(encoding='utf-8').strip())\n"
+        "        except Exception:\n"
+        "            pid = -1\n"
+        "        if pid > 0:\n"
+        "            for sig in (signal.SIGTERM, signal.SIGKILL):\n"
+        "                try:\n"
+        "                    os.killpg(pid, sig)\n"
+        "                except Exception:\n"
+        "                    try:\n"
+        "                        os.kill(pid, sig)\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "                deadline = time.monotonic() + (5.0 if sig == signal.SIGTERM else 2.0)\n"
+        "                alive = True\n"
+        "                while time.monotonic() < deadline:\n"
+        "                    try:\n"
+        "                        os.kill(pid, 0)\n"
+        "                        time.sleep(0.25)\n"
+        "                    except OSError:\n"
+        "                        alive = False\n"
+        "                        break\n"
+        "                if not alive:\n"
+        "                    break\n"
+        "        pf.unlink(missing_ok=True)\n"
+        "        print(f'RETIRED_REMOTE_PID pid={pid}', flush=True)\n"
+        f"for raw_p in {clean_paths!r}:\n"
+        "    p = Path(raw_p)\n"
+        "    if p.is_dir():\n"
+        "        shutil.rmtree(p, ignore_errors=True)\n"
+        "        print(f'CLEANED_DIR {p}', flush=True)\n"
+        "    elif p.exists():\n"
+        "        p.unlink(missing_ok=True)\n"
+        "        print(f'CLEANED_FILE {p}', flush=True)\n"
+        "print('REMOTE_RETIRE_OK', flush=True)\n"
+    )
+    res = subprocess.run(
+        [colab_bin, "exec", "--timeout", "60", "-s", session],
+        input=snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = ((res.stdout or "") + (res.stderr or "")).strip()
+    logger(f"[handoff] remote retire rc={res.returncode}: {out[-240:]}")
+    return res.returncode == 0 and "REMOTE_RETIRE_OK" in out
+
+
+def parse_download_specs(specs: list[str] | None) -> list[tuple[str, Path]]:
+    pairs: list[tuple[str, Path]] = []
+    for raw in specs or []:
+        if ":" not in raw:
+            raise ValueError(f"Expected '<remote_rel>:<local_abs>', got {raw!r}")
+        remote_rel, local_abs = raw.split(":", 1)
+        pairs.append((remote_rel.strip(), Path(local_abs.strip())))
+    return pairs
+
+
+def parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in pairs or []:
+        if "=" not in raw:
+            raise ValueError(f"Expected 'KEY=VALUE', got {raw!r}")
+        k, v = raw.split("=", 1)
+        out[k.strip()] = v
+    return out
+
+
+def parse_post_complete_argv(raw_json: str | None) -> list[str] | None:
+    if not raw_json:
+        return None
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed) or not parsed:
+        raise ValueError("--post-complete-exec-json must be a non-empty JSON list of strings")
+    return list(parsed)
+
+
+def run_pre_handoff_downloads(
+    colab_bin: str,
+    session: str,
+    pairs: list[tuple[str, Path]],
+    logger: Callable[[str], None] = print,
+) -> list[str]:
+    pulled: list[str] = []
+    for remote_rel, local_dst in pairs:
+        if colab_download_file(colab_bin, session, remote_rel, local_dst, timeout=240):
+            sz = local_dst.stat().st_size
+            sz_lbl = f"{sz // 1048576}MB" if sz >= 1048576 else f"{sz // 1024}KB"
+            pulled.append(f"{local_dst.name}({sz_lbl})")
+            logger(f"[handoff] pre-downloaded {remote_rel} -> {local_dst} ({sz_lbl})")
+        else:
+            logger(f"[handoff] WARNING: pre-download failed for {remote_rel}")
+    return pulled
 
 
 def sync_code_to_remote(
@@ -611,6 +749,8 @@ def watch_and_finish(
     multitrack_pt_dirs: list[str] | None = None,
     multitrack_val_pt: str = "/content/corpus_v3/val_gold_musdb18hq.pt",
     local_coreai_python: str | None = None,
+    post_complete_argv: list[str] | None = None,
+    post_complete_env: dict[str, str] | None = None,
     logger: Callable[[str], None] = print,
 ) -> int:
     if not deploy_pipeline(
@@ -646,6 +786,12 @@ def watch_and_finish(
             mirror_artifacts(colab_bin, session, mirror_dir, include_final=True, logger=logger)
             _maybe_export_local_coreai(repo_dir, mirror_dir, local_coreai_python, config_rel, logger)
             logger("VOXTUNE_QUEUE_COMPLETE")
+            if post_complete_argv:
+                child_env = os.environ.copy()
+                if post_complete_env:
+                    child_env.update(post_complete_env)
+                logger(f"[handoff] launching post-complete continuation command: {post_complete_argv}")
+                return int(subprocess.call(post_complete_argv, env=child_env))
             return 0
 
         if rc == 0:
@@ -716,6 +862,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         multitrack_pt_dirs=list(args.multitrack_pt_dir),
         multitrack_val_pt=args.multitrack_val_pt,
         local_coreai_python=args.local_coreai_python,
+        post_complete_argv=parse_post_complete_argv(args.post_complete_exec_json),
+        post_complete_env=parse_env_pairs(args.post_complete_env),
         logger=logger,
     )
 
@@ -726,15 +874,22 @@ def _cmd_queue_and_watch(args: argparse.Namespace) -> int:
     logger = _make_logger(mirror_dir / "voxtune_queue.log")
     colab_bin = resolve_colab_bin(args.colab_bin)
     wait_files = [Path(p) for p in args.wait_for_local_file]
+    wait_log = Path(args.wait_for_log_file) if args.wait_for_log_file else None
+    wait_markers = list(args.wait_for_log_marker)
+    pre_dl_pairs = parse_download_specs(args.pre_handoff_download)
+    post_argv = parse_post_complete_argv(args.post_complete_exec_json)
+    post_env = parse_env_pairs(args.post_complete_env)
 
     logger(
         f"[queue] started passive queue-and-watch for session='{args.session}' "
         f"upstream_pid={args.upstream_pid} grace={args.post_ready_grace_sec}s "
-        f"wait_files={[str(p) for p in wait_files]}"
+        f"wait_files={[str(p) for p in wait_files]} wait_log={wait_log} markers={wait_markers}"
     )
 
     ok = wait_for_local_files(
         wait_files,
+        wait_log_file=wait_log,
+        wait_log_markers=wait_markers,
         poll_sec=float(args.poll_local_sec),
         upstream_pid=args.upstream_pid,
         colab_bin=colab_bin,
@@ -746,12 +901,24 @@ def _cmd_queue_and_watch(args: argparse.Namespace) -> int:
         return 1
 
     if args.post_ready_grace_sec > 0:
-        logger(f"[handoff] waiting {args.post_ready_grace_sec}s post-mirror grace window...")
+        logger(f"[handoff] waiting {args.post_ready_grace_sec}s post-trigger grace window...")
         time.sleep(float(args.post_ready_grace_sec))
 
     if args.retire_local_pid:
         _retire_local_watcher_pid(int(args.retire_local_pid), logger)
         time.sleep(3.0)
+
+    if args.retire_remote_pid_file or args.cleanup_remote_path:
+        retire_remote_pid_and_cleanup(
+            colab_bin,
+            args.session,
+            remote_pid_file=args.retire_remote_pid_file,
+            cleanup_remote_paths=list(args.cleanup_remote_path),
+            logger=logger,
+        )
+
+    if pre_dl_pairs:
+        run_pre_handoff_downloads(colab_bin, args.session, pre_dl_pairs, logger=logger)
 
     return watch_and_finish(
         colab_bin,
@@ -765,6 +932,8 @@ def _cmd_queue_and_watch(args: argparse.Namespace) -> int:
         multitrack_pt_dirs=list(args.multitrack_pt_dir),
         multitrack_val_pt=args.multitrack_val_pt,
         local_coreai_python=args.local_coreai_python,
+        post_complete_argv=post_argv,
+        post_complete_env=post_env,
         logger=logger,
     )
 
@@ -807,6 +976,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--multitrack-pt-dir", action="append", default=["/content/corpus_v3/shards"])
     p_watch.add_argument("--multitrack-val-pt", default="/content/corpus_v3/val_gold_musdb18hq.pt")
     p_watch.add_argument("--local-coreai-python", default=None)
+    p_watch.add_argument("--post-complete-exec-json", default=None)
+    p_watch.add_argument("--post-complete-env", action="append", default=[])
     p_watch.add_argument("--colab-bin", default=None)
     p_watch.set_defaults(func=_cmd_watch)
 
@@ -817,9 +988,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--config", default="configs/voxtune_v1_a100.yaml")
     p_q.add_argument("--remote-repo-dir", default=DEFAULT_REMOTE_REPO_DIR)
     p_q.add_argument("--wait-for-local-file", action="append", default=[])
+    p_q.add_argument("--wait-for-log-file", default=None)
+    p_q.add_argument("--wait-for-log-marker", action="append", default=[])
     p_q.add_argument("--poll-local-sec", type=float, default=30.0)
     p_q.add_argument("--upstream-pid", type=int, default=None)
     p_q.add_argument("--retire-local-pid", type=int, default=None)
+    p_q.add_argument("--retire-remote-pid-file", default=None)
+    p_q.add_argument("--cleanup-remote-path", action="append", default=[])
+    p_q.add_argument("--pre-handoff-download", action="append", default=[])
     p_q.add_argument("--fallback-remote-done-flag", default=None)
     p_q.add_argument("--post-ready-grace-sec", type=int, default=90)
     p_q.add_argument("--ticks", type=int, default=24)
@@ -827,6 +1003,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--multitrack-pt-dir", action="append", default=["/content/corpus_v3/shards"])
     p_q.add_argument("--multitrack-val-pt", default="/content/corpus_v3/val_gold_musdb18hq.pt")
     p_q.add_argument("--local-coreai-python", default=None)
+    p_q.add_argument("--post-complete-exec-json", default=None)
+    p_q.add_argument("--post-complete-env", action="append", default=[])
     p_q.add_argument("--colab-bin", default=None)
     p_q.set_defaults(func=_cmd_queue_and_watch)
 
