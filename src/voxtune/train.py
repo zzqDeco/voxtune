@@ -129,8 +129,14 @@ def _evaluate_ema(
         ctgt = batch["note_center_delta_cents"].to(dev)
         vm = batch["voiced_mask"].to(dev)
 
-        d_pred, b_pred, c_pred = ema_model(feats, ctrls)
-        _, metrics = s1_loss_fn(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
+        if hasattr(ema_model, "forward_with_logits"):
+            d_pred, b_logits, c_pred = ema_model.forward_with_logits(feats, ctrls)
+            _, metrics = s1_loss_fn(
+                d_pred, torch.sigmoid(b_logits), c_pred, dtgt, btgt, ctgt, vm, boundary_logits=b_logits
+            )
+        else:
+            d_pred, b_pred, c_pred = ema_model(feats, ctrls)
+            _, metrics = s1_loss_fn(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
         val_losses.append(metrics["total"])
         mask = vm > 0.5
         if bool(mask.any()):
@@ -215,6 +221,7 @@ def train_pipeline(
         window_frames=cfg.audio.window_frames,
         identity_ratio=cfg.training.identity_ratio,
         ref_dropout_prob=cfg.features.ref_dropout_prob,
+        guide_ref_aug_prob=cfg.training.guide_ref_aug_prob,
         is_train=True,
         seed=cfg.training.seed,
     )
@@ -301,7 +308,9 @@ def train_pipeline(
             lr=cfg.training.lr_stage1,
             weight_decay=cfg.training.weight_decay,
         )
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, s1_epochs))
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt, T_max=max(1, s1_epochs), eta_min=cfg.training.lr_stage1 * 0.06
+        )
         start_ep = 1
         if resume_state is not None and resume_stage == 1:
             if "optimizer_state_dict" in resume_state:
@@ -323,8 +332,21 @@ def train_pipeline(
 
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
-                    d_pred, b_pred, c_pred = model(feats, ctrls)
-                    loss, metrics = s1_loss_fn(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
+                    if hasattr(model, "forward_with_logits"):
+                        d_pred, b_logits, c_pred = model.forward_with_logits(feats, ctrls)
+                        loss, metrics = s1_loss_fn(
+                            d_pred,
+                            torch.sigmoid(b_logits),
+                            c_pred,
+                            dtgt,
+                            btgt,
+                            ctgt,
+                            vm,
+                            boundary_logits=b_logits,
+                        )
+                    else:
+                        d_pred, b_pred, c_pred = model(feats, ctrls)
+                        loss, metrics = s1_loss_fn(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
@@ -433,7 +455,12 @@ def train_pipeline(
                     lr=cfg.training.lr_stage2,
                     weight_decay=cfg.training.weight_decay,
                 )
-                sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=max(1, s2_epochs))
+                sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    opt2, T_max=max(1, s2_epochs), eta_min=cfg.training.lr_stage2 * 0.25
+                )
+                teacher_s1 = copy.deepcopy(ema.shadow).to(dev).eval()
+                for tp in teacher_s1.parameters():
+                    tp.requires_grad_(False)
                 if resume_state is not None and resume_stage == 2:
                     if "optimizer_state_dict" in resume_state:
                         opt2.load_state_dict(resume_state["optimizer_state_dict"])
@@ -443,6 +470,7 @@ def train_pipeline(
                 val_ceiling = (
                     best_s1_val_loss * 1.03 if np.isfinite(best_s1_val_loss) else float("inf")
                 )
+                replay_w = float(cfg.training.stage2_replay_weight)
 
                 for epoch in range(s2_start_ep, s2_epochs + 1):
                     model.train()
@@ -465,10 +493,32 @@ def train_pipeline(
 
                         opt2.zero_grad(set_to_none=True)
                         with torch.amp.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
-                            loss_s2, m_s2 = s2_loss_fn(model, feats, ctrls, raw_midi, chroma, vm, is_id)
-                            rd, rb_p, rc_p = model(r_feats, r_ctrls)
-                            loss_rep, _ = s1_loss_fn(rd, rb_p, rc_p, r_dtgt, r_btgt, r_ctgt, r_vm)
-                            loss = loss_s2 + 0.5 * loss_rep
+                            loss_s2, m_s2 = s2_loss_fn(
+                                model,
+                                feats,
+                                ctrls,
+                                raw_midi,
+                                chroma,
+                                vm,
+                                is_id,
+                                teacher_model=teacher_s1,
+                            )
+                            if hasattr(model, "forward_with_logits"):
+                                rd, rb_logits, rc_p = model.forward_with_logits(r_feats, r_ctrls)
+                                loss_rep, _ = s1_loss_fn(
+                                    rd,
+                                    torch.sigmoid(rb_logits),
+                                    rc_p,
+                                    r_dtgt,
+                                    r_btgt,
+                                    r_ctgt,
+                                    r_vm,
+                                    boundary_logits=rb_logits,
+                                )
+                            else:
+                                rd, rb_p, rc_p = model(r_feats, r_ctrls)
+                                loss_rep, _ = s1_loss_fn(rd, rb_p, rc_p, r_dtgt, r_btgt, r_ctgt, r_vm)
+                            loss = loss_s2 + replay_w * loss_rep
 
                         scaler.scale(loss).backward()
                         scaler.unscale_(opt2)

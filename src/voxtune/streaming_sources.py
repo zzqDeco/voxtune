@@ -118,14 +118,28 @@ def segment_notes_from_f0(
     voiced_mask: np.ndarray,
     min_note_frames: int = 8,
     split_semitones: float = 0.65,
+    log_rms_norm: np.ndarray | None = None,
+    sibilant_prob: np.ndarray | None = None,
 ) -> list[NoteSegment]:
-    """Segment a voiced MIDI contour into note candidates using median filtering."""
+    """Segment a voiced MIDI contour into note candidates using median filtering
+    and optional energy-dip / sibilant re-articulation cues for same-pitch notes."""
     n = int(midi.shape[0])
     if n == 0:
         return []
     vm = (voiced_mask > 0.5) & np.isfinite(midi) & (midi > 0.0)
     if not np.any(vm):
         return []
+
+    rms_arr = (
+        np.asarray(log_rms_norm, dtype=np.float32)
+        if log_rms_norm is not None and len(log_rms_norm) >= n
+        else None
+    )
+    sib_arr = (
+        np.asarray(sibilant_prob, dtype=np.float32)
+        if sibilant_prob is not None and len(sibilant_prob) >= n
+        else None
+    )
 
     raw_spans: list[tuple[int, int]] = []
     start = -1
@@ -160,11 +174,36 @@ def segment_notes_from_f0(
         else:
             smooth = filled
 
+        seg_rms = rms_arr[sp_s:sp_e] if rms_arr is not None else None
+        seg_sib = sib_arr[sp_s:sp_e] if sib_arr is not None else None
+
         cur_s = 0
         anchor = float(smooth[0])
         local_segs: list[NoteSegment] = []
-        for j in range(1, smooth.shape[0]):
-            if abs(float(smooth[j]) - anchor) >= split_semitones:
+        span_len = smooth.shape[0]
+        for j in range(1, span_len):
+            pitch_jump = abs(float(smooth[j]) - anchor) >= split_semitones
+            reartic = False
+            if (
+                not pitch_jump
+                and (j - cur_s) >= min_note_frames
+                and (span_len - j) >= min_note_frames
+            ):
+                if (
+                    seg_sib is not None
+                    and float(seg_sib[j]) >= 0.42
+                    and float(seg_sib[j - 1]) < 0.42
+                ):
+                    reartic = True
+                elif seg_rms is not None and j + 1 < span_len:
+                    cur_v = float(seg_rms[j])
+                    if cur_v <= float(seg_rms[j - 1]) and cur_v < float(seg_rms[j + 1]):
+                        prev_peak = float(np.max(seg_rms[max(cur_s, j - 6) : j]))
+                        next_peak = float(np.max(seg_rms[j + 1 : min(span_len, j + 7)]))
+                        if (prev_peak - cur_v) >= 0.22 and (next_peak - cur_v) >= 0.16:
+                            reartic = True
+
+            if pitch_jump or reartic:
                 sub = smooth[cur_s:j]
                 if sub.size >= 3:
                     p = float(np.round(np.median(sub)))
@@ -503,6 +542,80 @@ def _align_1d_np(arr: np.ndarray, target_len: int) -> np.ndarray:
     return np.interp(dx, sx, arr.astype(np.float32)).astype(np.float32)
 
 
+def align_gtsinger_ref_by_phonemes(
+    ref_f0: np.ndarray,
+    ref_conf: np.ndarray,
+    src_item: dict[str, Any],
+    ref_item: dict[str, Any],
+    target_frames: int,
+    frame_rate_hz: float = 100.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Piecewise-linearly warp reference vocal F0/conf onto source timing via GTSinger `ph_durs`."""
+    rf0 = np.asarray(ref_f0, dtype=np.float32)
+    rconf = np.asarray(ref_conf, dtype=np.float32)
+    if target_frames <= 0 or rf0.shape[0] == 0 or rconf.shape[0] == 0:
+        return np.zeros(max(0, target_frames), dtype=np.float32), np.zeros(
+            max(0, target_frames), dtype=np.float32
+        )
+
+    raw_sd = src_item.get("ph_durs") or []
+    raw_rd = ref_item.get("ph_durs") or []
+    if len(raw_sd) == 0 or len(raw_sd) != len(raw_rd):
+        return _align_1d_np(rf0, target_frames), _align_1d_np(rconf, target_frames)
+
+    src_ph = src_item.get("ph") or []
+    ref_ph = ref_item.get("ph") or []
+    if len(src_ph) == len(raw_sd) and len(ref_ph) == len(raw_rd):
+        matches = sum(1 for a, b in zip(src_ph, ref_ph) if str(a) == str(b))
+        if matches < int(0.8 * len(raw_sd)):
+            return _align_1d_np(rf0, target_frames), _align_1d_np(rconf, target_frames)
+
+    try:
+        sd = np.asarray([max(0.0, float(x)) for x in raw_sd], dtype=np.float64)
+        rd = np.asarray([max(0.0, float(x)) for x in raw_rd], dtype=np.float64)
+    except (TypeError, ValueError):
+        return _align_1d_np(rf0, target_frames), _align_1d_np(rconf, target_frames)
+
+    if float(sd.sum()) <= 1e-4 or float(rd.sum()) <= 1e-4:
+        return _align_1d_np(rf0, target_frames), _align_1d_np(rconf, target_frames)
+
+    src_knots = np.concatenate(([0.0], np.cumsum(sd))) * float(frame_rate_hz)
+    ref_knots = np.concatenate(([0.0], np.cumsum(rd))) * float(frame_rate_hz)
+
+    # Deduplicate non-increasing knots so np.interp is strictly monotone
+    keep = np.concatenate(([True], np.diff(src_knots) > 1e-6))
+    src_knots = src_knots[keep]
+    ref_knots = ref_knots[keep]
+    if src_knots.shape[0] < 2:
+        return _align_1d_np(rf0, target_frames), _align_1d_np(rconf, target_frames)
+
+    dst_idx = np.arange(target_frames, dtype=np.float64)
+    mapped_ref_pos = np.interp(dst_idx, src_knots, ref_knots)
+    mapped_ref_pos = np.clip(mapped_ref_pos, 0.0, float(rf0.shape[0] - 1))
+
+    # Avoid smearing 0 Hz across voiced/unvoiced boundaries by interpolating log-Hz on voiced samples
+    ref_grid = np.arange(rf0.shape[0], dtype=np.float64)
+    out_conf = np.interp(mapped_ref_pos, ref_grid, rconf.astype(np.float64)).astype(np.float32)
+
+    i0 = np.floor(mapped_ref_pos).astype(np.int64)
+    i1 = np.minimum(i0 + 1, rf0.shape[0] - 1)
+    frac = (mapped_ref_pos - i0).astype(np.float32)
+    f0_0 = rf0[i0]
+    f0_1 = rf0[i1]
+    both_voiced = (f0_0 > 0.0) & (f0_1 > 0.0)
+    out_f0 = np.where(
+        both_voiced,
+        np.exp(
+            (1.0 - frac) * np.log(np.maximum(f0_0, 1e-3))
+            + frac * np.log(np.maximum(f0_1, 1e-3))
+        ),
+        np.where(frac < 0.5, f0_0, f0_1),
+    ).astype(np.float32)
+    out_f0 = np.where(out_conf >= 0.35, out_f0, 0.0).astype(np.float32)
+    out_conf = np.where(out_f0 > 0.0, out_conf, 0.0).astype(np.float32)
+    return out_f0, out_conf
+
+
 def stream_gtsinger_corpus(
     output_dir: Path,
     corruptor: WaveformPitchCorruptor,
@@ -589,7 +702,7 @@ def stream_gtsinger_corpus(
 
     def _download_pair(
         task: tuple[str, dict[str, Any], dict[str, Any] | None],
-    ) -> tuple[str, dict[str, Any], torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None, torch.Tensor | None, torch.Tensor | None]:
         lang, item, ref_item = task
         wf = str(item["wav_fn"])
         enc = "/".join(urllib.parse.quote(seg) for seg in wf.split("/"))
@@ -602,11 +715,11 @@ def stream_gtsinger_corpus(
             rraw = _fetch_bytes_with_backoff(f"{base_url}/{renc}")
             if rraw is not None:
                 ref_wav = _decode_audio_bytes_48k_mono(rraw)
-        return lang, item, wav, ref_wav
+        return lang, item, ref_item, wav, ref_wav
 
     processed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
-        for lang, item, wav, ref_wav in pool.map(_download_pair, selected):
+        for lang, item, ref_item, wav, ref_wav in pool.map(_download_pair, selected):
             if wav is None:
                 stats["failed"] += 1
                 continue
@@ -626,17 +739,20 @@ def stream_gtsinger_corpus(
             tgt_f0, tgt_conf = corruptor.track_f0(wav, n_frames)
             tgt_midi = hz_to_midi(tgt_f0).numpy()
             voiced_mask = (tgt_conf.numpy() >= 0.35) & (tgt_midi > 0.0)
+            vm_vals = tgt_midi[tgt_midi > 0.0]
+            p75 = float(np.percentile(vm_vals, 75)) if vm_vals.size else 64.0
 
             # Bootstrap residual bank on real studio singing (never touches vocadito!)
             if split == "stage1_train" and len(bank) < 4000:
                 bank.ingest_utterance(tgt_midi, voiced_mask.astype(np.float32), notes)
 
-            if len(bank) > 0:
-                _, err_cents = bank.transplant(
-                    tgt_midi, notes, scale=rng.uniform(0.55, 1.35), rng=rng
-                )
-            else:
-                err_cents = np.zeros(n_frames, dtype=np.float32)
+            _, err_cents = bank.sample_structured_pitch_error(
+                tgt_midi,
+                notes,
+                singer_p75_midi=p75,
+                scale=rng.uniform(0.75, 1.30),
+                rng=rng,
+            )
 
             degraded_wav, raw_f0, raw_conf = corruptor.corrupt_and_observe(
                 wav,
@@ -651,16 +767,19 @@ def stream_gtsinger_corpus(
             chroma = synthesize_chord_chroma_from_midi(
                 torch.from_numpy(centers), torch.from_numpy(centers > 0.0)
             )
-            vm_vals = tgt_midi[tgt_midi > 0.0]
-            p75 = float(np.percentile(vm_vals, 75)) if vm_vals.size else 64.0
 
             ref_f0_np = None
             ref_conf_np = None
             if ref_wav is not None:
                 rf_n = max(1, int(round(ref_wav.shape[0] / 480.0)))
                 rf0, rconf = corruptor.track_f0(ref_wav, rf_n)
-                ref_f0_np = _align_1d_np(rf0.numpy(), n_frames)
-                ref_conf_np = _align_1d_np(rconf.numpy(), n_frames)
+                if ref_item is not None:
+                    ref_f0_np, ref_conf_np = align_gtsinger_ref_by_phonemes(
+                        rf0.numpy(), rconf.numpy(), item, ref_item, n_frames
+                    )
+                else:
+                    ref_f0_np = _align_1d_np(rf0.numpy(), n_frames)
+                    ref_conf_np = _align_1d_np(rconf.numpy(), n_frames)
                 stats["ref_paired"] += 1
 
             out_path = output_dir / split / f"{uid}.npz"
@@ -734,6 +853,7 @@ def _process_pt_window_batch(
     is_val_file: bool,
     max_pseudo_stage1: int,
     max_pseudo_stage2: int,
+    max_stage2_anchors: int = 400,
 ) -> None:
     if not batch_items:
         return
@@ -761,7 +881,13 @@ def _process_pt_window_batch(
 
         chroma_t = extract_chroma_12d(bgm, 48000, 480, n_frames=n_frames)
         chroma_np = chroma_t.numpy()
-        notes = segment_notes_from_f0(tgt_midi, vm.astype(np.float32))
+        log_rms_c, sib_c = compute_rms_and_sibilance(voc, 48000, 480, n_frames)
+        notes = segment_notes_from_f0(
+            tgt_midi,
+            vm.astype(np.float32),
+            log_rms_norm=log_rms_c.numpy(),
+            sibilant_prob=sib_c.numpy(),
+        )
         bounds, centers = build_boundary_and_center_targets(n_frames, notes)
         voiced_midi = tgt_midi[vm]
         p75 = float(np.percentile(voiced_midi, 75)) if voiced_midi.size else 64.0
@@ -779,7 +905,6 @@ def _process_pt_window_batch(
 
         if is_val_file:
             # Write clean studio eval track (zero harm gate) + corrupted stage1_val pair
-            log_rms_c, sib_c = compute_rms_and_sibilance(voc, 48000, 480, n_frames)
             eval_p = output_dir / "studio_clean_eval" / f"{uid_key}.npz"
             _save_stage2_npz(
                 eval_p,
@@ -795,8 +920,10 @@ def _process_pt_window_batch(
             stats["studio_clean_eval"] += 1
 
             _, err_c = (
-                bank.transplant(tgt_midi, notes, scale=1.0, rng=rng)
-                if (len(bank) > 0 and notes)
+                bank.sample_structured_pitch_error(
+                    tgt_midi, notes, singer_p75_midi=p75, scale=1.0, rng=rng
+                )
+                if notes
                 else (tgt_midi, np.zeros(n_frames, dtype=np.float32))
             )
             deg, raw_f0, raw_conf = corruptor.corrupt_and_observe(
@@ -827,12 +954,18 @@ def _process_pt_window_batch(
             continue
 
         if tier in ("true_stem", "studio_fx"):
-            # True stems & studio FX go to Stage 1 (paired + real BGM bleed) AND Stage 2 zero-harm anchors
+            # True stems & studio FX go to Stage 1 (paired + real BGM bleed) AND capped Stage 2 zero-harm anchors
             is_val_split = (tier == "true_stem") and _deterministic_is_val(it["track_uid"])
             split = "stage1_val" if is_val_split else "stage1_train"
             _, err_c = (
-                bank.transplant(tgt_midi, notes, scale=rng.uniform(0.6, 1.35), rng=rng)
-                if (len(bank) > 0 and notes)
+                bank.sample_structured_pitch_error(
+                    tgt_midi,
+                    notes,
+                    singer_p75_midi=p75,
+                    scale=rng.uniform(0.75, 1.30),
+                    rng=rng,
+                )
+                if notes
                 else (tgt_midi, np.zeros(n_frames, dtype=np.float32))
             )
             deg, raw_f0, raw_conf = corruptor.corrupt_and_observe(
@@ -861,7 +994,6 @@ def _process_pt_window_batch(
             syncer.record_written(split, sp, item_id=uid_key)
             stats[split] += 1
 
-            log_rms_c, sib_c = compute_rms_and_sibilance(voc, 48000, 480, n_frames)
             if is_val_split:
                 ep = output_dir / "studio_clean_eval" / f"{uid_key}.npz"
                 _save_stage2_npz(
@@ -869,7 +1001,7 @@ def _process_pt_window_batch(
                 )
                 syncer.record_written("studio_clean_eval", ep)
                 stats["studio_clean_eval"] += 1
-            else:
+            elif stats["stage2_anchors"] < max_stage2_anchors:
                 s2p = output_dir / "stage2" / f"{uid_key}_id.npz"
                 _save_stage2_npz(
                     s2p, tgt_f0.numpy(), tgt_conf.numpy(), chroma_np, log_rms_c.numpy(), sib_c.numpy(), p75, 1
@@ -894,8 +1026,14 @@ def _process_pt_window_batch(
 
         if is_pure and stats["pseudo_stage1"] < max_pseudo_stage1:
             _, err_c = (
-                bank.transplant(tgt_midi, notes, scale=rng.uniform(0.6, 1.3), rng=rng)
-                if (len(bank) > 0 and notes)
+                bank.sample_structured_pitch_error(
+                    tgt_midi,
+                    notes,
+                    singer_p75_midi=p75,
+                    scale=rng.uniform(0.75, 1.30),
+                    rng=rng,
+                )
+                if notes
                 else (tgt_midi, np.zeros(n_frames, dtype=np.float32))
             )
             deg, raw_f0, raw_conf = corruptor.corrupt_and_observe(
@@ -925,7 +1063,6 @@ def _process_pt_window_batch(
             stats["stage1_train"] += 1
             stats["pseudo_stage1"] += 1
         elif is_detuned and stats["pseudo_stage2"] < max_pseudo_stage2:
-            log_rms_c, sib_c = compute_rms_and_sibilance(voc, 48000, 480, n_frames)
             s2p = output_dir / "stage2" / f"{uid_key}.npz"
             _save_stage2_npz(
                 s2p, tgt_f0.numpy(), tgt_conf.numpy(), chroma_np, log_rms_c.numpy(), sib_c.numpy(), p75, 0
@@ -950,6 +1087,7 @@ def mine_multitrack_pt_shards(
     max_pseudo_windows_scan: int = 4500,
     max_pseudo_stage1: int = 800,
     max_pseudo_stage2: int = 1200,
+    max_stage2_anchors: int = 400,
     batch_size: int = 16,
     seed: int = 42,
 ) -> dict[str, int]:
@@ -1002,6 +1140,7 @@ def mine_multitrack_pt_shards(
                     is_val_file=True,
                     max_pseudo_stage1=max_pseudo_stage1,
                     max_pseudo_stage2=max_pseudo_stage2,
+                    max_stage2_anchors=max_stage2_anchors,
                 )
                 batch.clear()
         if batch:
@@ -1017,6 +1156,7 @@ def mine_multitrack_pt_shards(
                 is_val_file=True,
                 max_pseudo_stage1=max_pseudo_stage1,
                 max_pseudo_stage2=max_pseudo_stage2,
+                max_stage2_anchors=max_stage2_anchors,
             )
 
     # 2. Pick first existing candidate shards directory
@@ -1082,6 +1222,7 @@ def mine_multitrack_pt_shards(
                     is_val_file=False,
                     max_pseudo_stage1=max_pseudo_stage1,
                     max_pseudo_stage2=max_pseudo_stage2,
+                    max_stage2_anchors=max_stage2_anchors,
                 )
                 batch.clear()
         if stats["shards_scanned"] % 15 == 0:
@@ -1105,5 +1246,6 @@ def mine_multitrack_pt_shards(
             is_val_file=False,
             max_pseudo_stage1=max_pseudo_stage1,
             max_pseudo_stage2=max_pseudo_stage2,
+            max_stage2_anchors=max_stage2_anchors,
         )
     return stats

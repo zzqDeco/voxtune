@@ -75,6 +75,29 @@ def _vibrato_stft_loss(
         return F.l1_loss(mag_p, mag_g)
 
 
+def _soft_dice_loss(
+    probs: torch.Tensor, targets: torch.Tensor, eps: float = 1.0
+) -> torch.Tensor:
+    """1D soft Dice loss per sequence to calibrate sparse 100 Hz onset probabilities."""
+    inter = (probs * targets).sum(dim=-1)
+    denom = probs.sum(dim=-1) + targets.sum(dim=-1)
+    return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
+
+
+def _masked_smooth_1d(x: torch.Tensor, mask: torch.Tensor, win_len: int = 35) -> torch.Tensor:
+    """Voiced-masked normalized Hann low-pass average for sustained note DC loss."""
+    t = int(x.shape[-1])
+    k = min(int(win_len) | 1, t if t % 2 == 1 else max(1, t - 1))
+    if k < 3:
+        return x * mask
+    pad = k // 2
+    w = torch.hann_window(k, dtype=torch.float32, device=x.device)
+    w = (w / w.sum().clamp_min(1e-8)).view(1, 1, k)
+    num = F.conv1d((x * mask).unsqueeze(1), w, padding=pad)
+    den = F.conv1d(mask.unsqueeze(1), w, padding=pad).clamp_min(1e-3)
+    return (num / den).squeeze(1) * mask
+
+
 class Stage1Loss(nn.Module):
     """Stage 1 supervised expressive pitch correction & note segmentation loss."""
 
@@ -91,6 +114,8 @@ class Stage1Loss(nn.Module):
         boundary_target: torch.Tensor,
         center_target: torch.Tensor,
         voiced_mask: torch.Tensor,
+        *,
+        boundary_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         with torch.amp.autocast(delta_pred.device.type, enabled=False):
             dp = delta_pred.float()
@@ -124,12 +149,31 @@ class Stage1Loss(nn.Module):
             # 3. Vibrato-band 1D-STFT spectrum loss
             l_vib = _vibrato_stft_loss(dp, dt, vm)
 
-            # 4. Note boundary BCE loss (FP32 outside autocast for AMP safety)
-            b_clamped = bp.clamp(1e-5, 1.0 - 1e-5)
-            l_bnd = F.binary_cross_entropy(b_clamped, bt.clamp(0.0, 1.0))
+            # 4. Note boundary loss (pos-weighted BCEWithLogits + optional Soft-Dice in FP32)
+            bt_c = bt.clamp(0.0, 1.0)
+            logits = (
+                boundary_logits.float()
+                if boundary_logits is not None
+                else torch.logit(bp.clamp(1e-5, 1.0 - 1e-5))
+            )
+            pos_w = logits.new_tensor(float(self.cfg.boundary_pos_weight))
+            l_bce = F.binary_cross_entropy_with_logits(logits, bt_c, pos_weight=pos_w)
+            probs = torch.sigmoid(logits) if boundary_logits is not None else bp.clamp(0.0, 1.0)
+            if float(self.cfg.boundary_dice_weight) > 0.0:
+                l_bnd = l_bce + float(self.cfg.boundary_dice_weight) * _soft_dice_loss(probs, bt_c)
+            else:
+                l_bnd = l_bce
 
             # 5. Note center delta Huber loss
             l_ctr = _masked_huber(cp, ct, vm, delta=self.cfg.huber_delta_cents)
+
+            # 6. Sustained note DC consistency loss (prevents under-correction on 15-60c detune)
+            if float(self.cfg.dc_weight) > 0.0 and dp.shape[1] >= 5:
+                dp_dc = _masked_smooth_1d(dp, vm, win_len=35)
+                dt_dc = _masked_smooth_1d(dt, vm, win_len=35)
+                l_dc = _masked_huber(dp_dc, dt_dc, vm, delta=10.0)
+            else:
+                l_dc = dp.new_tensor(0.0)
 
             total = (
                 l_huber
@@ -138,6 +182,7 @@ class Stage1Loss(nn.Module):
                 + self.cfg.vibrato_weight * l_vib
                 + self.cfg.boundary_weight * l_bnd
                 + self.cfg.center_weight * l_ctr
+                + float(self.cfg.dc_weight) * l_dc
             )
         metrics = {
             "total": float(total.detach().item()),
@@ -147,6 +192,7 @@ class Stage1Loss(nn.Module):
             "vibrato": float(l_vib.detach().item()),
             "boundary": float(l_bnd.detach().item()),
             "center": float(l_ctr.detach().item()),
+            "dc": float(l_dc.detach().item()),
         }
         return total, metrics
 
@@ -241,11 +287,17 @@ class Stage2UnpairedLoss(nn.Module):
         bgm_chroma: torch.Tensor,
         voiced_mask: torch.Tensor,
         is_identity: torch.Tensor | None = None,
+        *,
+        teacher_model: nn.Module | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         delta1, bnd1, _ = model(features, controls)
         with torch.amp.autocast(features.device.type, enabled=False):
             feats2 = apply_delta_to_features(features.float(), delta1.float())
         delta2, _, _ = model(feats2.to(features.dtype), controls)
+        bnd_ref: torch.Tensor | None = None
+        if teacher_model is not None:
+            with torch.no_grad():
+                _, bnd_ref, _ = teacher_model(features, controls)
 
         with torch.amp.autocast(features.device.type, enabled=False):
             d1 = delta1.float()
@@ -281,8 +333,11 @@ class Stage2UnpairedLoss(nn.Module):
             else:
                 l_id = d1.new_tensor(0.0)
 
-            # 5. Mild sparsity regularizer on note boundary probs
-            l_bnd_reg = (b1 ** 2).mean()
+            # 5. Preserve Stage-1 onset detector via teacher consistency (avoid crushing probs toward 0)
+            if bnd_ref is not None:
+                l_bnd_reg = F.mse_loss(b1, bnd_ref.float())
+            else:
+                l_bnd_reg = (b1 ** 2).mean()
 
             # 6. Temporal smoothness & excursion penalty to prevent triad-snapping passing tones
             if d1.shape[1] >= 2:

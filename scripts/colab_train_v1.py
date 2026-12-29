@@ -28,17 +28,23 @@ def _resolve_vocadito_root(raw_path: str | None) -> Path | None:
 
 def _write_markdown_report(out_path: Path, winner_label: str, reports: dict[str, dict]) -> None:
     lines = [
-        "# VoxTune v1 Zero-Sim Benchmark Report",
+        "# VoxTune Zero-Sim Benchmark Report",
         "",
         f"**Selected Winner:** `{winner_label}`",
         "",
-        "| Checkpoint | MAE Before (c) | MAE After (c) | Onset F1 | Vibrato Retention | Wrong Snap | Studio Harm (c) | Gate (< 4.0c) |",
+        "| Checkpoint | Note-Center MAE (Before -> After c) | Frame MAE (Nat / Hard c) | Onset F1 | Vib Keep (Nat / Hard) | Wrong Snap | Studio Harm (c) | Gate (< 4.0c) |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for name, r in reports.items():
+        nc_b = float(r.get("note_center_mae_before", 0.0))
+        nc_a = float(r.get("note_center_mae_after", 0.0))
+        h_mae = float(r.get("hard_cents_mae_after", r["cents_mae_after"]))
+        h_vib = float(r.get("hard_vibrato_retention_ratio", 1.0))
         lines.append(
-            f"| `{name}` | {r['cents_mae_before']:.2f} | {r['cents_mae_after']:.2f} | "
-            f"{r['note_onset_f1']:.3f} | {r['vibrato_band_retention_ratio']:.3f} | "
+            f"| `{name}` | {nc_b:.2f} -> {nc_a:.2f} | "
+            f"{r['cents_mae_after']:.2f} / {h_mae:.2f} | "
+            f"{r['note_onset_f1']:.3f} | "
+            f"{r['vibrato_band_retention_ratio']:.3f} / {h_vib:.3f} | "
             f"{r['wrong_semitone_snap_rate']:.4f} | {r['intune_harm_median_cents']:.2f} | "
             f"{'PASS' if r['passed_intune_harm_gate'] else 'FAIL'} |"
         )
@@ -107,10 +113,17 @@ def main() -> None:
             rep = evaluator.evaluate_tracks(model, tracks, studio_clean_tracks=clean_tracks)
             reports[name] = rep.to_dict()
 
-        # Select candidate passing harm gate with lowest post-correction MAE; fallback to lowest MAE
+        # Select candidate passing harm gate with lowest weighted note-center + frame MAE
         passing = [(n, p) for n, p in candidates if reports[n]["passed_intune_harm_gate"]]
         pool = passing if passing else candidates
-        winner_name, winner_path = min(pool, key=lambda pair: reports[pair[0]]["cents_mae_after"])
+
+        def _score_candidate(pair: tuple[str, Path]) -> float:
+            rep_d = reports[pair[0]]
+            nc = float(rep_d.get("note_center_mae_after", 0.0))
+            fr = float(rep_d["cents_mae_after"])
+            return (0.65 * nc + 0.35 * fr) if nc > 0.0 else fr
+
+        winner_name, winner_path = min(pool, key=_score_candidate)
         if winner_path != out / "best.pt":
             shutil.copy2(winner_path, out / "best.pt")
 

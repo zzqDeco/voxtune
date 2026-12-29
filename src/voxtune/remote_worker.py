@@ -246,6 +246,12 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         "--done-flag",
         str(done_flag),
     ]
+    if args.corpus_dir:
+        cmd.extend(["--corpus-dir", str(args.corpus_dir)])
+    if args.run_dir:
+        cmd.extend(["--run-dir", str(args.run_dir)])
+    if args.drive_root:
+        cmd.extend(["--drive-root", str(args.drive_root)])
     for mt_dir in args.multitrack_pt_dir:
         cmd.extend(["--multitrack-pt-dir", mt_dir])
     if args.multitrack_val_pt:
@@ -299,6 +305,9 @@ def main(argv: list[str] | None = None) -> None:
     p_launch.add_argument("--offset-path", default="/content/voxtune_v1.offset")
     p_launch.add_argument("--pid-path", default="/content/voxtune_v1.pid")
     p_launch.add_argument("--done-flag", default="/content/ALL_DONE_VOXTUNE_V1")
+    p_launch.add_argument("--corpus-dir", default=None)
+    p_launch.add_argument("--run-dir", default=None)
+    p_launch.add_argument("--drive-root", default=None)
     p_launch.add_argument("--multitrack-pt-dir", action="append", default=["/content/corpus_v3/shards"])
     p_launch.add_argument("--multitrack-val-pt", default="/content/corpus_v3/val_gold_musdb18hq.pt")
     p_launch.set_defaults(func=_cmd_launch)

@@ -61,6 +61,19 @@ def main() -> int:
         flush=True,
     )
 
+    # Reuse cached vocadito benchmark audio/annotations if already extracted on host
+    cached_voc = Path("/content/voxtune_corpus/vocadito_raw")
+    dst_voc = args.corpus_dir / "vocadito_raw"
+    if _find_vocadito_dir(dst_voc) is None and _find_vocadito_dir(cached_voc) is not None:
+        args.corpus_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if not dst_voc.exists():
+                dst_voc.symlink_to(cached_voc)
+            print(f"[voxtune-pipeline] reused cached vocadito -> {dst_voc}", flush=True)
+        except OSError:
+            shutil.copytree(cached_voc, dst_voc, dirs_exist_ok=True)
+            print(f"[voxtune-pipeline] copied cached vocadito -> {dst_voc}", flush=True)
+
     build_cmd = [
         sys.executable,
         "-u",

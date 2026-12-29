@@ -212,6 +212,88 @@ class RealResidualBank:
         corrupted = np.where(t_midi > 0.0, t_midi + err / 100.0, 0.0).astype(np.float32)
         return corrupted, err
 
+    def sample_structured_pitch_error(
+        self,
+        target_midi: np.ndarray | torch.Tensor,
+        notes: Iterable[NoteSegment],
+        *,
+        singer_p75_midi: float = 64.0,
+        scale: float = 1.0,
+        dc_prob: float = 0.82,
+        rng: random.Random | None = None,
+        smooth_sigma_frames: float = 1.2,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Inject zero-centered empirical scoop/jitter plus realistic note-level DC pitch drift.
+
+        Avoids the v1.0 zero-mean residual bank collapse by pairing empirical intra-note
+        micro-trajectories with explicit per-note DC detuning, high-register flat sag,
+        and leap overshoot/undershoot.
+        """
+        r = rng or random
+        t_midi = (
+            target_midi.detach().cpu().numpy().astype(np.float32)
+            if isinstance(target_midi, torch.Tensor)
+            else np.asarray(target_midi, dtype=np.float32)
+        )
+        err = np.zeros_like(t_midi, dtype=np.float32)
+        prev_midi: float | None = None
+        total = t_midi.shape[0]
+
+        for seg in notes:
+            s = max(0, int(seg.start_frame))
+            e = min(total, int(seg.end_frame))
+            dur = e - s
+            if dur <= 0:
+                continue
+            leap = 0.0 if prev_midi is None else float(seg.pitch_midi - prev_midi)
+
+            # 1. Zero-centered empirical intra-note scoop / jitter trajectory
+            if self.all_trajectories:
+                traj = self.sample(leap, float(seg.pitch_midi), dur, rng=r) * float(scale)
+                m0 = int(0.2 * dur)
+                m1 = max(m0 + 1, int(0.8 * dur))
+                traj = traj - float(np.median(traj[m0:m1]))
+                if r.random() < 0.5:
+                    traj = -traj
+            else:
+                traj = np.zeros(dur, dtype=np.float32)
+
+            # 2. Note-level DC intonation bias (moderate 12-52c + heavy 52-88c)
+            dc_bias = 0.0
+            if r.random() < dc_prob:
+                sign = 1.0 if r.random() < 0.5 else -1.0
+                if r.random() < 0.70:
+                    dc_bias = sign * r.uniform(12.0, 52.0)
+                else:
+                    dc_bias = sign * r.uniform(52.0, 88.0)
+
+            # 3. High-register flat sag correlated with register_rel
+            if float(seg.pitch_midi) > float(singer_p75_midi) + 1.0 and r.random() < 0.45:
+                reg_scale = min(1.5, (float(seg.pitch_midi) - float(singer_p75_midi)) / 7.0)
+                dc_bias -= r.uniform(12.0, 42.0) * reg_scale
+
+            note_err = traj + dc_bias
+
+            # 4. Interval-leap transient overshoot / undershoot decaying over <=180ms
+            if abs(leap) >= 3.0 and dur >= 6 and r.random() < 0.65:
+                k_len = min(dur, 18)
+                amp = (1.0 if r.random() < 0.5 else -1.0) * r.uniform(15.0, 38.0)
+                decay = np.exp(-np.arange(k_len, dtype=np.float32) / max(3.0, k_len / 2.5))
+                note_err[:k_len] += amp * decay
+
+            err[s:e] = np.clip(note_err, -self.max_abs_cents, self.max_abs_cents)
+            prev_midi = float(seg.pitch_midi)
+
+        if smooth_sigma_frames > 0.0 and total >= 3:
+            radius = max(1, int(round(smooth_sigma_frames * 2.5)))
+            xs = np.arange(-radius, radius + 1, dtype=np.float32)
+            k = np.exp(-0.5 * (xs / float(smooth_sigma_frames)) ** 2)
+            k /= k.sum()
+            err = np.convolve(np.pad(err, radius, mode="edge"), k, mode="valid").astype(np.float32)
+
+        corrupted = np.where(t_midi > 0.0, t_midi + err / 100.0, 0.0).astype(np.float32)
+        return corrupted, err
+
     def save(self, path: str | Path) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)

@@ -26,6 +26,35 @@ DEFAULT_REMOTE_REPO_DIR = "/content/voxtune"
 DEFAULT_REMOTE_SRC_TAR = "content/voxtune-src.tar.gz"
 DEFAULT_REMOTE_DONE_FLAG = "/content/ALL_DONE_VOXTUNE_V1"
 
+
+def resolve_run_tag_paths(run_tag: str = "v1") -> dict[str, str]:
+    """Return isolated remote workspace, Drive, log, pid, and done-flag paths for `run_tag`."""
+    raw = (run_tag or "v1").strip() or "v1"
+    if raw == "v1":
+        return {
+            "run_tag": "v1",
+            "corpus_dir": "/content/voxtune_corpus",
+            "run_dir": "/content/voxtune_runs/v1",
+            "drive_root": "/content/drive/MyDrive/VoxTune/v1",
+            "done_flag": DEFAULT_REMOTE_DONE_FLAG,
+            "log_path": "/content/voxtune_v1.log",
+            "offset_path": "/content/voxtune_v1.offset",
+            "pid_path": "/content/voxtune_v1.pid",
+            "drive_log_path": "/content/drive/MyDrive/VoxTune/v1/logs/voxtune_v1.log",
+        }
+    safe = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in raw)
+    return {
+        "run_tag": safe,
+        "corpus_dir": f"/content/voxtune_corpus_{safe}",
+        "run_dir": f"/content/voxtune_runs/{safe}",
+        "drive_root": f"/content/drive/MyDrive/VoxTune/{safe}",
+        "done_flag": f"/content/ALL_DONE_VOXTUNE_{safe.upper()}",
+        "log_path": f"/content/voxtune_{safe}.log",
+        "offset_path": f"/content/voxtune_{safe}.offset",
+        "pid_path": f"/content/voxtune_{safe}.pid",
+        "drive_log_path": f"/content/drive/MyDrive/VoxTune/{safe}/logs/voxtune_{safe}.log",
+    }
+
 _PACK_INCLUDE_FILES: tuple[str, ...] = ("pyproject.toml", "README.md", "WEIGHTS_LICENSE.md")
 _PACK_INCLUDE_DIRS: tuple[str, ...] = ("configs", "src", "scripts", "tests")
 _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
@@ -518,6 +547,7 @@ def deploy_pipeline(
     *,
     config_rel: str = "configs/voxtune_v1_a100.yaml",
     remote_repo_dir: str = DEFAULT_REMOTE_REPO_DIR,
+    run_tag: str = "v1",
     multitrack_pt_dirs: list[str] | None = None,
     multitrack_val_pt: str = "/content/corpus_v3/val_gold_musdb18hq.pt",
     logger: Callable[[str], None] = print,
@@ -525,14 +555,27 @@ def deploy_pipeline(
     if not sync_code_to_remote(colab_bin, session, repo_dir, remote_repo_dir=remote_repo_dir, logger=logger):
         return False
 
+    paths = resolve_run_tag_paths(run_tag)
     argv = [
         "launch",
         "--repo-dir",
         remote_repo_dir,
         "--config",
         config_rel,
+        "--log-path",
+        paths["log_path"],
+        "--offset-path",
+        paths["offset_path"],
+        "--pid-path",
+        paths["pid_path"],
         "--done-flag",
-        DEFAULT_REMOTE_DONE_FLAG,
+        paths["done_flag"],
+        "--corpus-dir",
+        paths["corpus_dir"],
+        "--run-dir",
+        paths["run_dir"],
+        "--drive-root",
+        paths["drive_root"],
     ]
     for d in (multitrack_pt_dirs or ["/content/corpus_v3/shards"]):
         argv.extend(["--multitrack-pt-dir", d])
@@ -548,26 +591,34 @@ def deploy_pipeline(
         check=False,
     )
     out = ((res.stdout or "") + (res.stderr or "")).strip()
-    logger(f"[deploy] rc={res.returncode} {out[-240:]}")
+    logger(f"[deploy:{paths['run_tag']}] rc={res.returncode} {out[-240:]}")
     return res.returncode == 0
 
 
-def build_mirror_plan(mirror_dir: Path, *, include_final: bool) -> list[tuple[list[str], Path]]:
+def build_mirror_plan(
+    mirror_dir: Path,
+    *,
+    include_final: bool,
+    run_tag: str = "v1",
+) -> list[tuple[list[str], Path]]:
+    paths = resolve_run_tag_paths(run_tag)
+    r_run = paths["run_dir"].lstrip("/")
+    r_drv = paths["drive_root"].lstrip("/")
     targets: list[tuple[list[str], Path]] = [
         (
-            ["content/voxtune_runs/v1/latest.pt", "content/drive/MyDrive/VoxTune/v1/checkpoints/latest.pt"],
+            [f"{r_run}/latest.pt", f"{r_drv}/checkpoints/latest.pt"],
             mirror_dir / "latest.pt",
         ),
         (
-            ["content/voxtune_runs/v1/best.pt", "content/drive/MyDrive/VoxTune/v1/best.pt"],
+            [f"{r_run}/best.pt", f"{r_drv}/best.pt"],
             mirror_dir / "best.pt",
         ),
         (
-            ["content/voxtune_runs/v1/best_stage1.pt", "content/drive/MyDrive/VoxTune/v1/best_stage1.pt"],
+            [f"{r_run}/best_stage1.pt", f"{r_drv}/best_stage1.pt"],
             mirror_dir / "best_stage1.pt",
         ),
         (
-            ["content/voxtune_runs/v1/train_summary.json", "content/drive/MyDrive/VoxTune/v1/train_summary.json"],
+            [f"{r_run}/train_summary.json", f"{r_drv}/train_summary.json"],
             mirror_dir / "train_summary.json",
         ),
     ]
@@ -575,23 +626,23 @@ def build_mirror_plan(mirror_dir: Path, *, include_final: bool) -> list[tuple[li
         targets.extend(
             [
                 (
-                    ["content/voxtune_runs/v1/zero_sim_report.json", "content/drive/MyDrive/VoxTune/v1/zero_sim_report.json"],
+                    [f"{r_run}/zero_sim_report.json", f"{r_drv}/zero_sim_report.json"],
                     mirror_dir / "zero_sim_report.json",
                 ),
                 (
-                    ["content/voxtune_runs/v1/zero_sim_report.md", "content/drive/MyDrive/VoxTune/v1/zero_sim_report.md"],
+                    [f"{r_run}/zero_sim_report.md", f"{r_drv}/zero_sim_report.md"],
                     mirror_dir / "zero_sim_report.md",
                 ),
                 (
-                    ["content/voxtune_runs/v1/export/model.onnx", "content/drive/MyDrive/VoxTune/v1/export/model.onnx"],
+                    [f"{r_run}/export/model.onnx", f"{r_drv}/export/model.onnx"],
                     mirror_dir / "model.onnx",
                 ),
                 (
-                    ["content/voxtune_runs/v1/export/voxtune_config.json", "content/drive/MyDrive/VoxTune/v1/export/voxtune_config.json"],
+                    [f"{r_run}/export/voxtune_config.json", f"{r_drv}/export/voxtune_config.json"],
                     mirror_dir / "voxtune_config.json",
                 ),
                 (
-                    ["content/voxtune_runs/v1/export/export_manifest.json", "content/drive/MyDrive/VoxTune/v1/export/export_manifest.json"],
+                    [f"{r_run}/export/export_manifest.json", f"{r_drv}/export/export_manifest.json"],
                     mirror_dir / "export_manifest.json",
                 ),
             ]
@@ -605,10 +656,13 @@ def mirror_artifacts(
     mirror_dir: Path,
     *,
     include_final: bool,
+    run_tag: str = "v1",
     logger: Callable[[str], None] = print,
 ) -> list[str]:
     pulled: list[str] = []
-    for remote_cands, local_dst in build_mirror_plan(mirror_dir, include_final=include_final):
+    for remote_cands, local_dst in build_mirror_plan(
+        mirror_dir, include_final=include_final, run_tag=run_tag
+    ):
         for rcand in remote_cands:
             if colab_download_file(colab_bin, session, rcand, local_dst):
                 sz = local_dst.stat().st_size
@@ -626,13 +680,31 @@ def _run_probe_cycle(
     cycle: int,
     *,
     remote_repo_dir: str,
+    run_tag: str = "v1",
     ticks: int,
     interval_sec: int,
     logger: Callable[[str], None],
 ) -> tuple[bool, bool, bool, int]:
-    logger(f"--- voxtune probe cycle {cycle} ---")
+    paths = resolve_run_tag_paths(run_tag)
+    logger(f"--- voxtune[{paths['run_tag']}] probe cycle {cycle} ---")
     snippet = _build_remote_worker_call(
-        ["probe", "--ticks", str(ticks), "--interval-sec", str(interval_sec)],
+        [
+            "probe",
+            "--log-path",
+            paths["log_path"],
+            "--offset-path",
+            paths["offset_path"],
+            "--pid-path",
+            paths["pid_path"],
+            "--done-flag",
+            paths["done_flag"],
+            "--drive-log-path",
+            paths["drive_log_path"],
+            "--ticks",
+            str(ticks),
+            "--interval-sec",
+            str(interval_sec),
+        ],
         remote_repo_dir,
     )
     proc = subprocess.Popen(
@@ -744,6 +816,7 @@ def watch_and_finish(
     *,
     config_rel: str = "configs/voxtune_v1_a100.yaml",
     remote_repo_dir: str = DEFAULT_REMOTE_REPO_DIR,
+    run_tag: str = "v1",
     ticks: int = 24,
     interval_sec: int = 25,
     multitrack_pt_dirs: list[str] | None = None,
@@ -759,6 +832,7 @@ def watch_and_finish(
         repo_dir,
         config_rel=config_rel,
         remote_repo_dir=remote_repo_dir,
+        run_tag=run_tag,
         multitrack_pt_dirs=multitrack_pt_dirs,
         multitrack_val_pt=multitrack_val_pt,
         logger=logger,
@@ -774,6 +848,7 @@ def watch_and_finish(
             session,
             cycle,
             remote_repo_dir=remote_repo_dir,
+            run_tag=run_tag,
             ticks=ticks,
             interval_sec=interval_sec,
             logger=logger,
@@ -783,7 +858,9 @@ def watch_and_finish(
             return 1
 
         if saw_done:
-            mirror_artifacts(colab_bin, session, mirror_dir, include_final=True, logger=logger)
+            mirror_artifacts(
+                colab_bin, session, mirror_dir, include_final=True, run_tag=run_tag, logger=logger
+            )
             _maybe_export_local_coreai(repo_dir, mirror_dir, local_coreai_python, config_rel, logger)
             logger("VOXTUNE_QUEUE_COMPLETE")
             if post_complete_argv:
@@ -803,12 +880,15 @@ def watch_and_finish(
                     repo_dir,
                     config_rel=config_rel,
                     remote_repo_dir=remote_repo_dir,
+                    run_tag=run_tag,
                     multitrack_pt_dirs=multitrack_pt_dirs,
                     multitrack_val_pt=multitrack_val_pt,
                     logger=logger,
                 )
             else:
-                mirror_artifacts(colab_bin, session, mirror_dir, include_final=False, logger=logger)
+                mirror_artifacts(
+                    colab_bin, session, mirror_dir, include_final=False, run_tag=run_tag, logger=logger
+                )
             time.sleep(3)
         else:
             consecutive_errors += 1
@@ -841,6 +921,7 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
         Path(args.repo_dir),
         config_rel=args.config,
         remote_repo_dir=args.remote_repo_dir,
+        run_tag=args.run_tag,
         multitrack_pt_dirs=list(args.multitrack_pt_dir),
         multitrack_val_pt=args.multitrack_val_pt,
     )
@@ -857,6 +938,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         mirror_dir,
         config_rel=args.config,
         remote_repo_dir=args.remote_repo_dir,
+        run_tag=args.run_tag,
         ticks=args.ticks,
         interval_sec=args.interval_sec,
         multitrack_pt_dirs=list(args.multitrack_pt_dir),
@@ -882,7 +964,7 @@ def _cmd_queue_and_watch(args: argparse.Namespace) -> int:
 
     logger(
         f"[queue] started passive queue-and-watch for session='{args.session}' "
-        f"upstream_pid={args.upstream_pid} grace={args.post_ready_grace_sec}s "
+        f"run_tag='{args.run_tag}' upstream_pid={args.upstream_pid} grace={args.post_ready_grace_sec}s "
         f"wait_files={[str(p) for p in wait_files]} wait_log={wait_log} markers={wait_markers}"
     )
 
@@ -927,6 +1009,7 @@ def _cmd_queue_and_watch(args: argparse.Namespace) -> int:
         mirror_dir,
         config_rel=args.config,
         remote_repo_dir=args.remote_repo_dir,
+        run_tag=args.run_tag,
         ticks=args.ticks,
         interval_sec=args.interval_sec,
         multitrack_pt_dirs=list(args.multitrack_pt_dir),
@@ -960,6 +1043,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--repo-dir", default=default_repo)
     p_dep.add_argument("--config", default="configs/voxtune_v1_a100.yaml")
     p_dep.add_argument("--remote-repo-dir", default=DEFAULT_REMOTE_REPO_DIR)
+    p_dep.add_argument("--run-tag", default="v1")
     p_dep.add_argument("--multitrack-pt-dir", action="append", default=["/content/corpus_v3/shards"])
     p_dep.add_argument("--multitrack-val-pt", default="/content/corpus_v3/val_gold_musdb18hq.pt")
     p_dep.add_argument("--colab-bin", default=None)
@@ -971,6 +1055,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--mirror-dir", required=True)
     p_watch.add_argument("--config", default="configs/voxtune_v1_a100.yaml")
     p_watch.add_argument("--remote-repo-dir", default=DEFAULT_REMOTE_REPO_DIR)
+    p_watch.add_argument("--run-tag", default="v1")
     p_watch.add_argument("--ticks", type=int, default=24)
     p_watch.add_argument("--interval-sec", type=int, default=25)
     p_watch.add_argument("--multitrack-pt-dir", action="append", default=["/content/corpus_v3/shards"])
@@ -987,6 +1072,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--mirror-dir", required=True)
     p_q.add_argument("--config", default="configs/voxtune_v1_a100.yaml")
     p_q.add_argument("--remote-repo-dir", default=DEFAULT_REMOTE_REPO_DIR)
+    p_q.add_argument("--run-tag", default="v1")
     p_q.add_argument("--wait-for-local-file", action="append", default=[])
     p_q.add_argument("--wait-for-log-file", default=None)
     p_q.add_argument("--wait-for-log-marker", action="append", default=[])

@@ -695,3 +695,179 @@ def test_parse_vocadito_notes_csv_zenodo_column_order(tmp_path: Path) -> None:
     assert len(n2) == 1
     assert n2[0] == n1[0]
 
+
+def test_v1_1_factorized_head_detune_response_deadzone_and_knobs(tmp_path: Path) -> None:
+    """Verify v1.1 factorized head safety, studio deadzone, natural vs hard knobs, and ONNX parity."""
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "voxtune_v1_1_a100.yaml"
+    cfg = load_config(cfg_path)
+    assert cfg.model.factorized_head is True
+    model = build_model(cfg)
+    model.eval()
+
+    b, t = 1, 500
+    feats = torch.zeros(b, t, FEATURE_DIM)
+    feats[:, 20:480, IDX_VOICED_MASK] = 1.0
+    feats[:, :, IDX_SIBILANT_PROB] = 0.0
+
+    # 1. Zero pitch_amount & unvoiced mask safety
+    ctrl_zero = torch.tensor([[0.0, 0.35, 0.5, 1.0]])
+    ctrl_nat = torch.tensor([[1.0, 0.35, 0.5, 1.0]])
+    ctrl_hard = torch.tensor([[1.0, 1.0, 0.5, 0.0]])
+    with torch.no_grad():
+        d0, _, _ = model(feats, ctrl_zero)
+        d1, b1, c1 = model(feats, ctrl_nat)
+    assert torch.all(d0 == 0.0)
+    assert torch.all(d1[:, :20] == 0.0) and torch.all(d1[:, 480:] == 0.0)
+    assert torch.all(c1[:, :20] == 0.0) and torch.all(c1[:, 480:] == 0.0)
+    assert torch.all((b1 >= 0.0) & (b1 <= 1.0))
+
+    # 2. Controlled physical head check via exact center_head signal injection
+    time_s = torch.arange(t, dtype=torch.float32) / 100.0
+    vib_c = 18.0 * torch.sin(2.0 * math.pi * 5.5 * time_s)
+
+    class _FixedCenterHead(torch.nn.Module):
+        def __init__(self, target_center_delta_c: torch.Tensor, max_delta: float) -> None:
+            super().__init__()
+            ratio = (target_center_delta_c / max_delta).clamp(-0.995, 0.995)
+            self.raw_out = torch.atanh(ratio).view(1, -1, 1)
+
+        def forward(self, h: torch.Tensor) -> torch.Tensor:
+            return self.raw_out.to(device=h.device, dtype=h.dtype)
+
+    orig_center_head = model.center_head
+    with torch.no_grad():
+        model.pitch_head.weight.zero_()
+        model.pitch_head.bias.zero_()
+
+        # 2a. Studio clean take: +1.5c DC + ±18c vibrato -> smooth deadzone < 0.6c harm
+        studio_err = 1.5 + vib_c
+        model.center_head = _FixedCenterHead(-studio_err, model.max_delta_cents)
+        d_studio, _, _ = model(feats, ctrl_nat)
+        mid = slice(120, 380)
+        assert abs(float(d_studio[0, mid].median().item())) < 0.6
+
+        # 2b. Detuned take: +25c DC + ±18c vibrato
+        detune_err = 25.0 + vib_c
+        model.center_head = _FixedCenterHead(-detune_err, model.max_delta_cents)
+        d_nat, _, _ = model(feats, ctrl_nat)
+        d_hard, _, _ = model(feats, ctrl_hard)
+
+        corr_nat = detune_err[mid] + d_nat[0, mid]
+        corr_hard = detune_err[mid] + d_hard[0, mid]
+        in_vib_std = float(vib_c[mid].std().item())
+
+        # Natural mode fixes >90% DC (|residual median| < 2.5c) and retains >90% vibrato std
+        assert abs(float(corr_nat.median().item())) < 2.5
+        assert float(corr_nat.std().item()) / in_vib_std > 0.90
+
+        # Hard mode fixes >90% DC and suppresses >85% vibrato std
+        assert abs(float(corr_hard.median().item())) < 2.5
+        assert float(corr_hard.std().item()) / in_vib_std < 0.15
+
+    model.center_head = orig_center_head
+
+    # 3. Static ONNX opset 17 export & ORT parity on v1.1 architecture
+    res = export_onnx(cfg, out_dir=tmp_path / "export_v1_1", checkpoint_path=None)
+    assert Path(res["onnx_path"]).is_file()
+    assert res["opset_version"] == 17
+    assert res["max_abs_diff"] < 5e-3
+
+
+def test_v1_1_phoneme_ref_align_boundary_dice_and_run_tag_isolation(tmp_path: Path) -> None:
+    """Verify phoneme-aligned ref_f0, re-articulation segmentation, Dice/DC/teacher losses, and run_tag."""
+    from voxtune.colab_ops import build_arg_parser, build_mirror_plan, resolve_run_tag_paths
+    from voxtune.config import ModelConfig
+    from voxtune.streaming_sources import align_gtsinger_ref_by_phonemes, segment_notes_from_f0
+
+    # 1. Phoneme-aligned GTSinger reference F0 warping
+    ref_f0 = np.concatenate([np.full(40, 261.63, dtype=np.float32), np.full(60, 329.63, dtype=np.float32)])
+    ref_conf = np.full(100, 0.95, dtype=np.float32)
+    src_item = {"ph": ["a", "b"], "ph_durs": [0.70, 0.30]}
+    ref_item = {"ph": ["a", "b"], "ph_durs": [0.40, 0.60]}
+    al_f0, al_conf = align_gtsinger_ref_by_phonemes(ref_f0, ref_conf, src_item, ref_item, target_frames=100)
+    assert abs(float(al_f0[60]) - 261.63) < 2.0
+    assert abs(float(al_f0[80]) - 329.63) < 2.0
+    assert float(al_conf[60]) > 0.8
+
+    # 2. Energy-dip and sibilant re-articulation splits same-pitch notes
+    midi = np.full(100, 60.0, dtype=np.float32)
+    vm = np.ones(100, dtype=np.float32)
+    rms = np.full(100, 0.75, dtype=np.float32)
+    rms[48:52] = [0.60, 0.45, 0.42, 0.65]  # clear valley >=0.22 & recovery >=0.16
+    sib = np.zeros(100, dtype=np.float32)
+    sib[75:77] = 0.60
+    segs = segment_notes_from_f0(midi, vm, min_note_frames=8, log_rms_norm=rms, sibilant_prob=sib)
+    assert len(segs) == 3
+
+    # 3. Structured pitch error injects real note-level DC bias even on empty bank
+    bank = RealResidualBank()
+    notes = [NoteSegment(0, 60, 60.0), NoteSegment(60, 120, 74.0)]
+    tgt_m = np.concatenate([np.full(60, 60.0, dtype=np.float32), np.full(60, 74.0, dtype=np.float32)])
+    _, err_c = bank.sample_structured_pitch_error(
+        tgt_m, notes, singer_p75_midi=65.0, scale=1.0, dc_prob=1.0, rng=random.Random(3)
+    )
+    assert float(np.abs(np.median(err_c[:60]))) >= 8.0
+
+    # 4. Stage1Loss (pos_weight + Soft-Dice + DC) & Stage2UnpairedLoss (frozen teacher) under bf16 autocast
+    cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "voxtune_v1_1_a100.yaml")
+    small_mcfg = ModelConfig(
+        d_model=32,
+        n_convnext_blocks=2,
+        convnext_dilations=[1, 2],
+        n_attn_blocks=1,
+        n_heads=2,
+        head_dim=16,
+        factorized_head=True,
+    )
+    model = build_model(small_mcfg)
+    teacher = build_model(small_mcfg).eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    s1 = Stage1Loss(cfg.training.stage1_loss)
+    s2 = Stage2UnpairedLoss(cfg.training.stage2_loss)
+
+    b, t = 2, 128
+    feats = torch.randn(b, t, FEATURE_DIM)
+    feats[:, :, IDX_VOICED_MASK] = 1.0
+    ctrls = torch.tensor([[1.0, 0.35, 0.5, 1.0], [1.0, 1.0, 0.5, 0.0]])
+    dtgt = torch.randn(b, t) * 20.0
+    btgt = torch.zeros(b, t)
+    btgt[:, 40] = 1.0
+    ctgt = torch.randn(b, t) * 15.0
+    vm_t = torch.ones(b, t)
+    raw_midi = torch.full((b, t), 60.2)
+    chroma = torch.rand(b, t, 12)
+    is_id = torch.tensor([1.0, 0.0])
+
+    teacher.load_state_dict(model.state_dict())
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+        d_pred, b_logits, c_pred = model.forward_with_logits(feats, ctrls)
+        loss1, m1 = s1(d_pred, torch.sigmoid(b_logits), c_pred, dtgt, btgt, ctgt, vm_t, boundary_logits=b_logits)
+        loss2, m2 = s2(model, feats, ctrls, raw_midi, chroma, vm_t, is_id, teacher_model=teacher)
+        total = loss1 + loss2
+
+    assert total.dtype == torch.float32 and torch.isfinite(total)
+    assert "dc" in m1 and "boundary" in m1 and "boundary_reg" in m2
+    assert m2["boundary_reg"] < 1e-4, "Matching teacher must yield near-zero boundary_reg MSE"
+    total.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+
+    # 5. Run-tag path isolation in colab_ops
+    p_v1 = resolve_run_tag_paths("v1")
+    p_v11 = resolve_run_tag_paths("v1_1")
+    assert p_v1["corpus_dir"] == "/content/voxtune_corpus"
+    assert p_v11["corpus_dir"] == "/content/voxtune_corpus_v1_1"
+    assert p_v11["run_dir"] == "/content/voxtune_runs/v1_1"
+    assert p_v11["done_flag"] == "/content/ALL_DONE_VOXTUNE_V1_1"
+    assert p_v1["drive_root"] != p_v11["drive_root"]
+    assert p_v1["pid_path"] != p_v11["pid_path"]
+
+    plan = build_mirror_plan(tmp_path, include_final=True, run_tag="v1_1")
+    assert all("v1_1" in cands[0] and "v1_1" in cands[1] for cands, _ in plan)
+    parsed = build_arg_parser().parse_args(
+        ["queue-and-watch", "--session", "gpu0", "--run-tag", "v1_1", "--mirror-dir", str(tmp_path)]
+    )
+    assert parsed.run_tag == "v1_1"
+
+

@@ -91,6 +91,33 @@ def _smooth_1d_hann(x: torch.Tensor, win_len: int = 25) -> torch.Tensor:
     return torch.nn.functional.conv1d(padded, win).view(t)
 
 
+def canonicalize_target_midi_to_centers(
+    tgt_midi: np.ndarray,
+    center_midi: np.ndarray,
+    max_bias_st: float = 0.45,
+) -> np.ndarray:
+    """Remove per-note steady-state DC drift from studio targets while preserving vibrato & glide."""
+    out = tgt_midi.astype(np.float32).copy()
+    n = min(out.shape[0], center_midi.shape[0])
+    i = 0
+    while i < n:
+        c_val = float(center_midi[i])
+        if c_val <= 0.0:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and abs(float(center_midi[j]) - c_val) < 1e-3:
+            j += 1
+        span_m = out[i:j]
+        valid = span_m > 0.0
+        if int(valid.sum()) >= 4:
+            bias = float(np.median(span_m[valid] - c_val))
+            if abs(bias) <= max_bias_st:
+                out[i:j] = np.where(valid, span_m - bias, 0.0).astype(np.float32)
+        i = j
+    return out
+
+
 def compute_control_conditioned_delta_target(
     raw_midi_t: torch.Tensor,
     tgt_midi_t: torch.Tensor,
@@ -111,23 +138,25 @@ def compute_control_conditioned_delta_target(
     if is_identity or pitch_amount <= 0.0:
         return torch.zeros_like(raw_midi_t)
 
-    # Decompose contour into slow glide (scoop/portamento) vs fast vibrato/micro-inflection.
+    # Decompose residual around note center into DC drift (removed), transient glide, and >3.7 Hz vibrato.
     has_center = both_voiced & (center_t > 0.0)
     resid_from_center = torch.where(has_center, tgt_midi_t - center_t, torch.zeros_like(tgt_midi_t))
-    glide_st = _smooth_1d_hann(resid_from_center, win_len=25)
-    vib_st = resid_from_center - glide_st
+    slow_27 = _smooth_1d_hann(resid_from_center, win_len=27)
+    dc_55 = _smooth_1d_hann(slow_27, win_len=55)
+    glide_st = slow_27 - dc_55
+    vib_st = resid_from_center - slow_27
 
-    smooth_tgt = _smooth_1d_hann(tgt_midi_t, win_len=25)
+    smooth_tgt = _smooth_1d_hann(tgt_midi_t, win_len=27)
     vib_no_center = torch.where(both_voiced, tgt_midi_t - smooth_tgt, torch.zeros_like(tgt_midi_t))
 
-    glide_keep = 1.0 - 0.80 * max(0.0, (pitch_speed - 0.35) / 0.65)
+    glide_keep = 1.0 - 0.85 * max(0.0, (pitch_speed - 0.25) / 0.75)
     eff_with_center = center_t + glide_keep * glide_st + vib_preserve * vib_st
     eff_without_center = smooth_tgt + vib_preserve * vib_no_center
     eff_tgt_midi = torch.where(has_center, eff_with_center, eff_without_center)
 
-    reg_pos = register_rel.clamp(0.0, 1.0)
+    reg_pos = register_rel.clamp(0.0, 1.5)
     eff_amount = torch.clamp(
-        pitch_amount * (1.0 + 0.35 * (high_support - 0.5) * reg_pos), 0.0, 1.0
+        pitch_amount * (1.0 + 0.35 * (high_support - 0.5) * reg_pos), 0.0, 1.20
     )
     delta_target = torch.where(
         both_voiced,
@@ -172,6 +201,7 @@ class VoxTuneShardDataset(Dataset):
         identity_ratio: float = 0.25,
         ref_dropout_prob: float = 0.50,
         transpose_range_st: int = 5,
+        guide_ref_aug_prob: float = 0.0,
         is_train: bool = True,
         seed: int = 42,
         residual_bank: RealResidualBank | None = None,
@@ -181,6 +211,7 @@ class VoxTuneShardDataset(Dataset):
         self.identity_ratio = float(identity_ratio)
         self.ref_dropout_prob = float(ref_dropout_prob)
         self.transpose_range_st = int(transpose_range_st)
+        self.guide_ref_aug_prob = float(guide_ref_aug_prob)
         self.is_train = is_train
         self.rng = random.Random(seed)
         self.residual_bank = residual_bank
@@ -221,10 +252,28 @@ class VoxTuneShardDataset(Dataset):
             ref_f0 = _crop_or_pad_1d(ref_f0, start, self.window_frames)
             ref_conf = _crop_or_pad_1d(ref_conf, start, self.window_frames)
 
-        # 25% zero-detune identity sample: feed clean studio target as input.
+        # Canonicalize studio target note medians strictly to musical note centers
+        tgt_midi_orig = hz_to_midi(torch.from_numpy(target_f0)).numpy()
+        tgt_midi_canon = canonicalize_target_midi_to_centers(tgt_midi_orig, center_midi)
+        target_f0 = midi_to_hz(torch.from_numpy(tgt_midi_canon)).numpy().astype(np.float32)
+
+        # Pure zero-detune identity sample: feed center-canonicalized studio target as input.
         is_identity = self.is_train and (self.rng.random() < self.identity_ratio)
         if is_identity:
             raw_f0 = target_f0.copy()
+
+        # Optional aligned guide-vocal reference F0 augmentation (improves ref_f0 tracking)
+        if (
+            self.is_train
+            and ref_f0 is None
+            and not is_identity
+            and self.guide_ref_aug_prob > 0.0
+            and self.rng.random() < self.guide_ref_aug_prob
+        ):
+            jitter_st = self.rng.uniform(-0.03, 0.03)
+            g_midi = np.where(tgt_midi_canon > 0.0, tgt_midi_canon + jitter_st, 0.0).astype(np.float32)
+            ref_f0 = midi_to_hz(torch.from_numpy(g_midi)).numpy().astype(np.float32)
+            ref_conf = np.where(ref_f0 > 0.0, 0.88, 0.0).astype(np.float32)
 
         # Transposition augmentation keeping pitch + chroma strictly equivariant.
         shift_st = 0
