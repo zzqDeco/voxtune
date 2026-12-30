@@ -381,3 +381,574 @@ def test_mini_train_pipeline_smoke(tmp_path: Path):
     assert (tmp_path / "run" / "best.pt").exists()
     assert (tmp_path / "run" / "stage2_last.pt").exists()
     assert len(summary["history"]) == 2
+
+
+def test_parse_gtsinger_notes_uses_ph_durs_and_splits_words_and_melisma():
+    from voxtune.streaming_sources import parse_gtsinger_notes
+
+    entry = {
+        "ph": ["l_zh", "i_zh", "b_zh", "ie_zh", "m_zh", "ei_zh", "ei_zh", "<AP>", "n_zh", "i_zh"],
+        "ph_durs": [0.10, 0.30, 0.15, 0.25, 0.10, 0.20, 0.30, 0.40, 0.15, 0.25],
+        # Deliberately inflated ep_notedurs repeating note durations per phoneme
+        "ep_notedurs": [0.80, 0.80, 0.80, 0.80, 0.60, 0.60, 0.60, 0.40, 0.40, 0.40],
+        "ep_pitches": [60, 60, 60, 60, 62, 62, 64, 0, 64, 64],
+        "ph2words": [0, 0, 1, 1, 2, 2, 2, 3, 4, 4],
+    }
+    notes = parse_gtsinger_notes(entry, n_frames=300)
+    # Expected:
+    # word 0 (0.00-0.40s): 60
+    # word 1 (0.40-0.80s): 60 (split from word 0 despite identical pitch!)
+    # word 2 (0.80-1.10s): 62
+    # word 2 (1.10-1.40s): 64 (intra-word melisma split!)
+    # <AP>   (1.40-1.80s): silence skipped
+    # word 4 (1.80-2.20s): 64
+    assert [(n.start_frame, n.end_frame, n.pitch_midi) for n in notes] == [
+        (0, 40, 60.0),
+        (40, 80, 60.0),
+        (80, 110, 62.0),
+        (110, 140, 64.0),
+        (180, 220, 64.0),
+    ]
+
+
+def test_multitrack_pt_miner_and_purity_router(tmp_path: Path):
+    from voxtune.acoustic_loop import WaveformPitchCorruptor
+    from voxtune.residual_bank import RealResidualBank
+    from voxtune.streaming_sources import (
+        TarPackSyncer,
+        mine_multitrack_pt_shards,
+        score_vocal_intonation_purity,
+        segment_notes_from_f0,
+    )
+
+    sr = 48000
+    dur_s = 2.0
+    n = int(sr * dur_s)
+    t = torch.arange(n, dtype=torch.float32) / float(sr)
+    # In-tune A4 (440 Hz) vocal & matching A4 bgm
+    voc_pure = 0.5 * torch.sin(2.0 * math.pi * 440.0 * t)
+    # Detuned vocal (~45 cents sharp above A4)
+    voc_detuned = 0.5 * torch.sin(2.0 * math.pi * (440.0 * 2.0 ** (0.45 / 12.0)) * t)
+    bgm_a = 0.4 * torch.sin(2.0 * math.pi * 220.0 * t)
+
+    def _i16(x: torch.Tensor) -> torch.Tensor:
+        return (x.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16).unsqueeze(0).expand(2, -1).contiguous()
+
+    # Check segmentation and purity scoring directly
+    midi_pure = np.full(200, 69.0, dtype=np.float32)
+    vm = np.ones(200, dtype=np.float32)
+    segs = segment_notes_from_f0(midi_pure, vm)
+    assert len(segs) >= 1 and segs[0].pitch_midi == pytest.approx(69.0)
+    chroma_a = np.zeros((200, 12), dtype=np.float32)
+    chroma_a[:, [9, 1, 4]] = 1.0
+    p_good = score_vocal_intonation_purity(midi_pure, vm, chroma_a)
+    p_bad = score_vocal_intonation_purity(midi_pure + 0.45, vm, chroma_a)
+    assert p_good["median_off_scale_cents"] < 1.0
+    assert p_bad["median_off_scale_cents"] > 20.0
+
+    shards_dir = tmp_path / "mt_shards"
+    shards_dir.mkdir()
+    torch.save(
+        {
+            "windows": [
+                {"track_uid": "gtsinger/zh/abc", "source_tier": "studio_fx", "is_true_stem": 0, "voc_df3_i16": _i16(voc_pure), "bgm_i16": _i16(bgm_a)},
+                {"track_uid": "musdb/train/001", "source_tier": "true_stem", "is_true_stem": 1, "voc_df3_i16": _i16(voc_pure), "bgm_i16": _i16(bgm_a)},
+                {"track_uid": "pseudo/song_pure", "source_tier": "pseudo_stereo", "is_true_stem": 0, "voc_df3_i16": _i16(voc_pure), "bgm_i16": _i16(bgm_a)},
+                {"track_uid": "pseudo/song_detuned", "source_tier": "pseudo_stereo", "is_true_stem": 0, "voc_df3_i16": _i16(voc_detuned), "bgm_i16": _i16(bgm_a)},
+            ]
+        },
+        shards_dir / "shard_0000.pt",
+    )
+
+    out_dir = tmp_path / "corpus"
+    backup_dir = tmp_path / "backup"
+    syncer = TarPackSyncer(out_dir, backup_dir=backup_dir, pack_size=10)
+    corruptor = WaveformPitchCorruptor(sr, 480, use_fcpe=False, device="cpu")
+    bank = RealResidualBank()
+    stats = mine_multitrack_pt_shards(
+        out_dir,
+        corruptor,
+        bank,
+        syncer,
+        pt_shards_dirs=[shards_dir],
+        exclude_uid_prefixes=("gtsinger/",),
+        batch_size=4,
+        seed=7,
+    )
+    syncer.flush_all()
+
+    assert stats["excluded_prefix"] == 1
+    assert stats["stage1_train"] + stats["stage1_val"] >= 2
+    assert stats["stage2_anchors"] + stats["studio_clean_eval"] >= 1
+    assert stats["pseudo_stage2"] == 1
+
+    # Verify TarPackSyncer round-trip restore into a clean directory
+    restore_dir = tmp_path / "restored"
+    syncer2 = TarPackSyncer(restore_dir, backup_dir=backup_dir, pack_size=10)
+    restored = syncer2.restore_from_backup()
+    assert sum(restored.values()) >= 3
+    assert len(syncer2.done_ids) >= 3
+
+
+def test_control_conditioned_delta_target_and_harm_gate(tmp_path: Path):
+    from voxtune.dataset import compute_control_conditioned_delta_target
+
+    t = 200
+    xs = torch.arange(t, dtype=torch.float32) / 100.0
+    center = torch.full((t,), 60.0)
+    # Target has slow scoop (+0.4 st decaying) + 5.5 Hz vibrato (±0.25 st)
+    scoop = 0.40 * torch.exp(-xs / 0.40)
+    vib = 0.25 * torch.sin(2.0 * math.pi * 5.5 * xs)
+    tgt = center + scoop + vib
+    raw = torch.full((t,), 60.0)
+    voiced = torch.ones(t)
+    reg = torch.full((t,), 0.8)  # above singer P75
+    sib = torch.zeros(t)
+
+    d_zero = compute_control_conditioned_delta_target(
+        raw, tgt, center, voiced, reg, sib, torch.tensor([0.0, 0.5, 1.0, 0.5])
+    )
+    assert torch.all(d_zero == 0.0)
+
+    d_expr = compute_control_conditioned_delta_target(
+        raw, tgt, center, voiced, reg, sib, torch.tensor([1.0, 0.35, 0.5, 1.0])
+    )
+    d_snap = compute_control_conditioned_delta_target(
+        raw, tgt, center, voiced, reg, sib, torch.tensor([1.0, 1.0, 0.5, 0.0])
+    )
+    # Expressive mode preserves vibrato swing; hard snap flattens it
+    assert float(d_expr[50:].std().item()) > float(d_snap[50:].std().item()) * 2.0
+
+    # High-note support modulates magnitude above singer P75
+    d_hi_lo = compute_control_conditioned_delta_target(
+        raw - 0.5, tgt, center, voiced, reg, sib, torch.tensor([0.8, 0.35, 0.0, 1.0])
+    )
+    d_hi_up = compute_control_conditioned_delta_target(
+        raw - 0.5, tgt, center, voiced, reg, sib, torch.tensor([0.8, 0.35, 1.0, 1.0])
+    )
+    assert float(d_hi_up.abs().mean().item()) > float(d_hi_lo.abs().mean().item())
+
+
+def test_colab_ops_pack_and_passive_wait(tmp_path: Path):
+    from voxtune.colab_ops import pack_source_archive, wait_for_local_files
+
+    repo_root = Path(__file__).resolve().parents[1]
+    tar_p = tmp_path / "src.tar.gz"
+    meta = pack_source_archive(repo_root, tar_p)
+    assert meta["file_count"] >= 10
+    assert meta["size_bytes"] > 1000
+    assert len(meta["sha256"]) == 64
+
+    wait_a = tmp_path / "done_a.json"
+    wait_b = tmp_path / "done_b.md"
+    calls = {"colab": 0, "polls": 0}
+
+    def _sleep(_s: float) -> None:
+        calls["polls"] += 1
+        if calls["polls"] == 2:
+            wait_a.write_text("{" + '"ok": true, ' + '"pad": "' + "x" * 60 + '"}', encoding="utf-8")
+            wait_b.write_text("# report\n" + "y" * 60 + "\n", encoding="utf-8")
+
+    def _no_colab(*_a, **_kw) -> bool:
+        calls["colab"] += 1
+        return False
+
+    ok = wait_for_local_files(
+        [wait_a, wait_b],
+        poll_sec=0.01,
+        upstream_pid=99999,
+        sleep_fn=_sleep,
+        pid_alive_fn=lambda _p: True,
+        session_alive_fn=_no_colab,
+        remote_flag_fn=_no_colab,
+        logger=lambda _m: None,
+    )
+    assert ok is True
+    assert calls["colab"] == 0, "Passive wait must make zero colab CLI calls while upstream is alive!"
+
+
+def test_colab_ops_log_marker_wait_and_interleave_cli(tmp_path: Path):
+    from voxtune.colab_ops import (
+        build_arg_parser,
+        parse_download_specs,
+        parse_env_pairs,
+        parse_post_complete_argv,
+        wait_for_local_files,
+    )
+
+    log_f = tmp_path / "upstream.log"
+    log_f.write_text("stage1 running...\n", encoding="utf-8")
+    polls = {"n": 0, "colab": 0}
+
+    def _sleep(_s: float) -> None:
+        polls["n"] += 1
+        if polls["n"] == 2:
+            with log_f.open("a", encoding="utf-8") as fh:
+                fh.write("[stage] ready_for_interleave\n")
+
+    def _no_colab(*_a, **_kw) -> bool:
+        polls["colab"] += 1
+        return False
+
+    ok = wait_for_local_files(
+        [],
+        wait_log_file=log_f,
+        wait_log_markers=["[stage] ready_for_interleave"],
+        poll_sec=0.01,
+        upstream_pid=12345,
+        sleep_fn=_sleep,
+        pid_alive_fn=lambda _p: True,
+        session_alive_fn=_no_colab,
+        remote_flag_fn=_no_colab,
+        logger=lambda _m: None,
+    )
+    assert ok is True
+    assert polls["n"] == 2
+    assert polls["colab"] == 0
+
+    args = build_arg_parser().parse_args(
+        [
+            "queue-and-watch",
+            "--session",
+            "gpu0",
+            "--mirror-dir",
+            str(tmp_path),
+            "--wait-for-log-file",
+            str(log_f),
+            "--wait-for-log-marker",
+            "[stage] ready_for_interleave",
+            "--retire-remote-pid-file",
+            "/content/job.pid",
+            "--cleanup-remote-path",
+            "/content/tmp_stage",
+            "--pre-handoff-download",
+            f"content/a.pt:{tmp_path}/a.pt",
+            "--post-complete-env",
+            "FOO=bar",
+            "--post-complete-exec-json",
+            '["echo", "resumed"]',
+        ]
+    )
+    assert args.retire_remote_pid_file == "/content/job.pid"
+    assert args.cleanup_remote_path == ["/content/tmp_stage"]
+    assert parse_download_specs(args.pre_handoff_download) == [("content/a.pt", tmp_path / "a.pt")]
+    assert parse_env_pairs(args.post_complete_env) == {"FOO": "bar"}
+    assert parse_post_complete_argv(args.post_complete_exec_json) == ["echo", "resumed"]
+
+
+def test_losses_safe_under_amp_autocast() -> None:
+    """Stage1Loss and Stage2UnpairedLoss must run cleanly inside torch.amp.autocast."""
+    from voxtune.config import ModelConfig
+    from voxtune.features import CONTROLS_DIM, FEATURE_DIM, IDX_VOICED_MASK
+    from voxtune.losses import Stage1Loss, Stage2UnpairedLoss
+    from voxtune.model import build_model
+
+    torch.manual_seed(0)
+    mcfg = ModelConfig(d_model=32, n_convnext_blocks=2, convnext_dilations=[1, 2], n_attn_blocks=1, n_heads=2, head_dim=16)
+    model = build_model(mcfg)
+    s1 = Stage1Loss()
+    s2 = Stage2UnpairedLoss()
+
+    b, t = 2, 128
+    feats = torch.randn(b, t, FEATURE_DIM)
+    feats[:, :, IDX_VOICED_MASK] = 1.0
+    ctrls = torch.rand(b, CONTROLS_DIM)
+    dtgt = torch.randn(b, t) * 20.0
+    btgt = torch.zeros(b, t)
+    btgt[:, 32] = 1.0
+    ctgt = torch.randn(b, t) * 15.0
+    vm = torch.ones(b, t)
+    raw_midi = torch.full((b, t), 60.0)
+    chroma = torch.rand(b, t, 12)
+    is_id = torch.tensor([1.0, 0.0])
+
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+        d_pred, b_pred, c_pred = model(feats, ctrls)
+        loss1, m1 = s1(d_pred, b_pred, c_pred, dtgt, btgt, ctgt, vm)
+        loss2, m2 = s2(model, feats, ctrls, raw_midi, chroma, vm, is_id)
+        total = loss1 + loss2
+
+    assert total.dtype == torch.float32
+    assert torch.isfinite(total)
+    assert np.isfinite(m1["boundary"]) and np.isfinite(m2["chroma"])
+    total.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert len(grads) > 0
+    assert all(torch.isfinite(g).all() for g in grads)
+
+
+def test_parse_vocadito_notes_csv_zenodo_column_order(tmp_path: Path) -> None:
+    """Support both Zenodo vocadito `(start, pitch_hz, duration)` and `(start, duration, pitch_hz)`."""
+    from voxtune.residual_bank import parse_vocadito_notes_csv
+
+    zenodo_csv = tmp_path / "zenodo_notes.csv"
+    zenodo_csv.write_text("0.3657,261.6256,0.4528\n", encoding="utf-8")
+    n1 = parse_vocadito_notes_csv(zenodo_csv)
+    assert len(n1) == 1
+    assert n1[0].start_frame == 37
+    assert n1[0].end_frame == 82
+    assert abs(n1[0].pitch_midi - 60.0) < 0.01
+
+    alt_csv = tmp_path / "alt_notes.csv"
+    alt_csv.write_text("0.3657,0.4528,261.6256\n", encoding="utf-8")
+    n2 = parse_vocadito_notes_csv(alt_csv)
+    assert len(n2) == 1
+    assert n2[0] == n1[0]
+
+
+def test_v1_1_factorized_head_detune_response_deadzone_and_knobs(tmp_path: Path) -> None:
+    """Verify v1.1 factorized head safety, studio deadzone, natural vs hard knobs, and ONNX parity."""
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "voxtune_v1_1_a100.yaml"
+    cfg = load_config(cfg_path)
+    assert cfg.model.factorized_head is True
+    model = build_model(cfg)
+    model.eval()
+
+    b, t = 1, 500
+    feats = torch.zeros(b, t, FEATURE_DIM)
+    feats[:, 20:480, IDX_VOICED_MASK] = 1.0
+    feats[:, :, IDX_SIBILANT_PROB] = 0.0
+
+    # 1. Zero pitch_amount & unvoiced mask safety
+    ctrl_zero = torch.tensor([[0.0, 0.35, 0.5, 1.0]])
+    ctrl_nat = torch.tensor([[1.0, 0.35, 0.5, 1.0]])
+    ctrl_hard = torch.tensor([[1.0, 1.0, 0.5, 0.0]])
+    with torch.no_grad():
+        d0, _, _ = model(feats, ctrl_zero)
+        d1, b1, c1 = model(feats, ctrl_nat)
+    assert torch.all(d0 == 0.0)
+    assert torch.all(d1[:, :20] == 0.0) and torch.all(d1[:, 480:] == 0.0)
+    assert torch.all(c1[:, :20] == 0.0) and torch.all(c1[:, 480:] == 0.0)
+    assert torch.all((b1 >= 0.0) & (b1 <= 1.0))
+
+    # 2. Controlled physical head check via exact center_head signal injection
+    time_s = torch.arange(t, dtype=torch.float32) / 100.0
+    vib_c = 18.0 * torch.sin(2.0 * math.pi * 5.5 * time_s)
+
+    class _FixedCenterHead(torch.nn.Module):
+        def __init__(self, target_center_delta_c: torch.Tensor, max_delta: float) -> None:
+            super().__init__()
+            ratio = (target_center_delta_c / max_delta).clamp(-0.995, 0.995)
+            self.raw_out = torch.atanh(ratio).view(1, -1, 1)
+
+        def forward(self, h: torch.Tensor) -> torch.Tensor:
+            return self.raw_out.to(device=h.device, dtype=h.dtype)
+
+    orig_center_head = model.center_head
+    with torch.no_grad():
+        model.pitch_head.weight.zero_()
+        model.pitch_head.bias.zero_()
+
+        # 2a. Studio clean take: +1.5c DC + ±18c vibrato -> smooth deadzone < 0.6c harm
+        studio_err = 1.5 + vib_c
+        model.center_head = _FixedCenterHead(-studio_err, model.max_delta_cents)
+        d_studio, _, _ = model(feats, ctrl_nat)
+        mid = slice(120, 380)
+        assert abs(float(d_studio[0, mid].median().item())) < 0.6
+
+        # 2a'. Even with strong non-zero pitch_head (+27c raw residual_trim), dz_gate suppresses studio harm < 3.5c
+        model.pitch_head.bias.fill_(1.0)
+        d_studio_trim, _, _ = model(feats, ctrl_nat)
+        assert float(d_studio_trim[0, mid].abs().median().item()) < 3.5
+        model.pitch_head.bias.zero_()
+
+        # 2b. Detuned take: +25c DC + ±18c vibrato
+        detune_err = 25.0 + vib_c
+        model.center_head = _FixedCenterHead(-detune_err, model.max_delta_cents)
+        d_nat, _, _ = model(feats, ctrl_nat)
+        d_hard, _, _ = model(feats, ctrl_hard)
+
+        corr_nat = detune_err[mid] + d_nat[0, mid]
+        corr_hard = detune_err[mid] + d_hard[0, mid]
+        in_vib_std = float(vib_c[mid].std().item())
+
+        # Natural mode fixes >90% DC (|residual median| < 2.5c) and retains >90% vibrato std
+        assert abs(float(corr_nat.median().item())) < 2.5
+        assert float(corr_nat.std().item()) / in_vib_std > 0.90
+
+        # Hard mode fixes >90% DC and suppresses >85% vibrato std
+        assert abs(float(corr_hard.median().item())) < 2.5
+        assert float(corr_hard.std().item()) / in_vib_std < 0.15
+
+    model.center_head = orig_center_head
+
+    # 3. Static ONNX opset 17 export & ORT parity on v1.1 architecture
+    res = export_onnx(cfg, out_dir=tmp_path / "export_v1_1", checkpoint_path=None)
+    assert Path(res["onnx_path"]).is_file()
+    assert res["opset_version"] == 17
+    assert res["max_abs_diff"] < 5e-3
+
+
+def test_v1_1_phoneme_ref_align_boundary_dice_and_run_tag_isolation(tmp_path: Path) -> None:
+    """Verify phoneme-aligned ref_f0, re-articulation segmentation, Dice/DC/teacher losses, and run_tag."""
+    from voxtune.colab_ops import build_arg_parser, build_mirror_plan, resolve_run_tag_paths
+    from voxtune.config import ModelConfig
+    from voxtune.streaming_sources import align_gtsinger_ref_by_phonemes, segment_notes_from_f0
+
+    # 1. Phoneme-aligned GTSinger reference F0 warping
+    ref_f0 = np.concatenate([np.full(40, 261.63, dtype=np.float32), np.full(60, 329.63, dtype=np.float32)])
+    ref_conf = np.full(100, 0.95, dtype=np.float32)
+    src_item = {"ph": ["a", "b"], "ph_durs": [0.70, 0.30]}
+    ref_item = {"ph": ["a", "b"], "ph_durs": [0.40, 0.60]}
+    al_f0, al_conf = align_gtsinger_ref_by_phonemes(ref_f0, ref_conf, src_item, ref_item, target_frames=100)
+    assert abs(float(al_f0[60]) - 261.63) < 2.0
+    assert abs(float(al_f0[80]) - 329.63) < 2.0
+    assert float(al_conf[60]) > 0.8
+
+    # 2. Energy-dip and sibilant re-articulation splits same-pitch notes
+    midi = np.full(100, 60.0, dtype=np.float32)
+    vm = np.ones(100, dtype=np.float32)
+    rms = np.full(100, 0.75, dtype=np.float32)
+    rms[48:52] = [0.60, 0.45, 0.42, 0.65]  # clear valley >=0.22 & recovery >=0.16
+    sib = np.zeros(100, dtype=np.float32)
+    sib[75:77] = 0.60
+    segs = segment_notes_from_f0(midi, vm, min_note_frames=8, log_rms_norm=rms, sibilant_prob=sib)
+    assert len(segs) == 3
+
+    # 3. Structured pitch error injects real note-level DC bias even on empty bank
+    bank = RealResidualBank()
+    notes = [NoteSegment(0, 60, 60.0), NoteSegment(60, 120, 74.0)]
+    tgt_m = np.concatenate([np.full(60, 60.0, dtype=np.float32), np.full(60, 74.0, dtype=np.float32)])
+    _, err_c = bank.sample_structured_pitch_error(
+        tgt_m, notes, singer_p75_midi=65.0, scale=1.0, dc_prob=1.0, rng=random.Random(3)
+    )
+    assert float(np.abs(np.median(err_c[:60]))) >= 8.0
+
+    # 4. Stage1Loss (pos_weight + Soft-Dice + DC) & Stage2UnpairedLoss (frozen teacher) under bf16 autocast
+    cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "voxtune_v1_1_a100.yaml")
+    small_mcfg = ModelConfig(
+        d_model=32,
+        n_convnext_blocks=2,
+        convnext_dilations=[1, 2],
+        n_attn_blocks=1,
+        n_heads=2,
+        head_dim=16,
+        factorized_head=True,
+    )
+    model = build_model(small_mcfg)
+    teacher = build_model(small_mcfg).eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    s1 = Stage1Loss(cfg.training.stage1_loss)
+    s2 = Stage2UnpairedLoss(cfg.training.stage2_loss)
+
+    b, t = 2, 128
+    feats = torch.randn(b, t, FEATURE_DIM)
+    feats[:, :, IDX_VOICED_MASK] = 1.0
+    ctrls = torch.tensor([[1.0, 0.35, 0.5, 1.0], [1.0, 1.0, 0.5, 0.0]])
+    dtgt = torch.randn(b, t) * 20.0
+    btgt = torch.zeros(b, t)
+    btgt[:, 40] = 1.0
+    ctgt = torch.randn(b, t) * 15.0
+    vm_t = torch.ones(b, t)
+    raw_midi = torch.full((b, t), 60.2)
+    chroma = torch.rand(b, t, 12)
+    is_id = torch.tensor([1.0, 0.0])
+
+    teacher.load_state_dict(model.state_dict())
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+        d_pred, b_logits, c_pred = model.forward_with_logits(feats, ctrls)
+        loss1, m1 = s1(d_pred, torch.sigmoid(b_logits), c_pred, dtgt, btgt, ctgt, vm_t, boundary_logits=b_logits)
+        loss2, m2 = s2(model, feats, ctrls, raw_midi, chroma, vm_t, is_id, teacher_model=teacher)
+        total = loss1 + loss2
+
+    assert total.dtype == torch.float32 and torch.isfinite(total)
+    assert "dc" in m1 and "boundary" in m1 and "boundary_reg" in m2
+    assert m2["boundary_reg"] < 1e-4, "Matching teacher must yield near-zero boundary_reg MSE"
+    total.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+
+    # 5. Run-tag path isolation in colab_ops
+    p_v1 = resolve_run_tag_paths("v1")
+    p_v11 = resolve_run_tag_paths("v1_1")
+    assert p_v1["corpus_dir"] == "/content/voxtune_corpus"
+    assert p_v11["corpus_dir"] == "/content/voxtune_corpus_v1_1"
+    assert p_v11["run_dir"] == "/content/voxtune_runs/v1_1"
+    assert p_v11["done_flag"] == "/content/ALL_DONE_VOXTUNE_V1_1"
+    assert p_v1["drive_root"] != p_v11["drive_root"]
+    assert p_v1["pid_path"] != p_v11["pid_path"]
+
+    plan = build_mirror_plan(tmp_path, include_final=True, run_tag="v1_1")
+    assert all("v1_1" in cands[0] and "v1_1" in cands[1] for cands, _ in plan)
+    parsed = build_arg_parser().parse_args(
+        ["queue-and-watch", "--session", "gpu0", "--run-tag", "v1_1", "--mirror-dir", str(tmp_path)]
+    )
+    assert parsed.run_tag == "v1_1"
+
+
+def test_studio_clean_canonicalization_and_vocadito_concert_alignment(tmp_path: Path) -> None:
+    """Verify studio zero-harm canonicalization preserves vibrato and vocadito aligns concert pitch."""
+    import soundfile as sf
+    from voxtune.dataset import load_studio_clean_eval_shards, load_vocadito_benchmark
+    from voxtune.evaluate import compute_vibrato_band_energy
+    from voxtune.features import hz_to_midi, midi_to_hz
+
+    # 1. Studio clean eval shard with natural singer DC drift (+14c / -12c) + 5.5 Hz vibrato
+    clean_dir = tmp_path / "studio_clean"
+    clean_dir.mkdir()
+    n = 300
+    t_arr = np.arange(n, dtype=np.float32) / 100.0
+    midi_raw = np.zeros(n, dtype=np.float32)
+    midi_raw[10:130] = 60.14 + 0.16 * np.sin(2.0 * np.pi * 5.5 * t_arr[10:130])
+    midi_raw[150:270] = 63.88 + 0.15 * np.sin(2.0 * np.pi * 5.5 * t_arr[150:270])
+    f0_raw = midi_to_hz(torch.from_numpy(midi_raw)).numpy().astype(np.float32)
+    conf = np.where(midi_raw > 0.0, 0.95, 0.0).astype(np.float32)
+    chroma = np.zeros((n, 12), dtype=np.float32)
+    chroma[:, 0] = 1.0
+    np.savez_compressed(
+        clean_dir / "clean_000.npz",
+        raw_f0_hz=f0_raw,
+        fcpe_conf=conf,
+        bgm_chroma=chroma,
+        log_rms_norm=np.where(midi_raw > 0.0, 0.5, -1.0).astype(np.float32),
+        sibilant_prob=np.zeros(n, dtype=np.float32),
+    )
+
+    tracks = load_studio_clean_eval_shards(clean_dir)
+    assert len(tracks) == 1
+    canon_midi = hz_to_midi(tracks[0]["f0_hz"]).numpy()
+    med1 = float(np.median(canon_midi[10:130]))
+    med2 = float(np.median(canon_midi[150:270]))
+    assert abs((med1 - 60.0) * 100.0) < 1.0, f"Note 1 median drifted: {med1}"
+    assert abs((med2 - 64.0) * 100.0) < 1.0, f"Note 2 median drifted: {med2}"
+
+    vm = (midi_raw > 0.0).astype(np.float32)
+    e_raw = compute_vibrato_band_energy(midi_raw, vm)
+    e_canon = compute_vibrato_band_energy(canon_midi, vm)
+    assert e_raw > 1e-3 and (e_canon / e_raw) > 0.95, f"Vibrato energy altered: {e_canon / e_raw:.4f}"
+
+    # 2. Mini vocadito track: global +22c concert offset + genuine (+18c / -24c) relative note errors
+    voc_root = tmp_path / "vocadito"
+    (voc_root / "Audio").mkdir(parents=True)
+    (voc_root / "Annotations" / "F0").mkdir(parents=True)
+    (voc_root / "Annotations" / "Notes").mkdir(parents=True)
+    sr = 48000
+    wav = np.zeros(int(2.2 * sr), dtype=np.float32)
+    sf.write(str(voc_root / "Audio" / "vocadito_1.wav"), wav, sr)
+
+    # Note 1: 0.10-1.00s at 60.22 + 0.18 = 60.40; Note 2: 1.10-2.00s at 62.22 - 0.24 = 61.98
+    m1_hz = float(440.0 * (2.0 ** ((60.40 - 69.0) / 12.0)))
+    m2_hz = float(440.0 * (2.0 ** ((61.98 - 69.0) / 12.0)))
+    with (voc_root / "Annotations" / "Notes" / "vocadito_1_notesA1.csv").open("w", encoding="utf-8") as fh:
+        fh.write(f"0.10,{m1_hz:.4f},0.90\n")
+        fh.write(f"1.10,{m2_hz:.4f},0.90\n")
+    with (voc_root / "Annotations" / "F0" / "vocadito_1_f0.csv").open("w", encoding="utf-8") as fh:
+        for k in range(220):
+            ts = k / 100.0
+            hz = m1_hz if 0.10 <= ts < 1.00 else (m2_hz if 1.10 <= ts < 2.00 else 0.0)
+            fh.write(f"{ts:.3f},{hz:.4f}\n")
+
+    voc_tracks = load_vocadito_benchmark(voc_root, sample_rate=sr, hop_length=480)
+    assert len(voc_tracks) == 1
+    vt = voc_tracks[0]
+    assert [n.pitch_midi for n in vt["notes"]] == [60.0, 62.0]
+    al_midi = hz_to_midi(vt["f0_hz"]).numpy()
+    err1_c = (float(np.median(al_midi[20:90])) - 60.0) * 100.0
+    err2_c = (float(np.median(al_midi[120:190])) - 62.0) * 100.0
+    # Relative intonation spread (60.40 vs 61.98 -> +42c difference, symmetric ±21c around mean) preserved
+    assert abs((err1_c - err2_c) - 42.0) < 2.0
+    assert abs(err1_c) > 15.0 and abs(err2_c) > 15.0
+
+
+

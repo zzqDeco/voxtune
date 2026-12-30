@@ -46,29 +46,56 @@ def _vibrato_stft_loss(
     hop_length: int = 32,
 ) -> torch.Tensor:
     """Compare modulation energy in the 4.0-8.5 Hz vibrato band via 1D-STFT."""
-    # Center-remove to isolate modulation rather than DC offset.
-    t = pred_cents.shape[-1]
-    if t < 16:
-        return pred_cents.new_tensor(0.0)
-    eff_nfft = min(n_fft, 1 << int(math.floor(math.log2(t))))
-    eff_nfft = max(16, eff_nfft)
-    eff_hop = max(4, min(hop_length, eff_nfft // 4))
+    with torch.amp.autocast(pred_cents.device.type, enabled=False):
+        pred_f = pred_cents.float()
+        target_f = target_cents.float()
+        mask_f = voiced_mask.float()
+        # Center-remove to isolate modulation rather than DC offset.
+        t = pred_f.shape[-1]
+        if t < 16:
+            return pred_f.new_tensor(0.0)
+        eff_nfft = min(n_fft, 1 << int(math.floor(math.log2(t))))
+        eff_nfft = max(16, eff_nfft)
+        eff_hop = max(4, min(hop_length, eff_nfft // 4))
 
-    p = pred_cents * voiced_mask
-    g = target_cents * voiced_mask
-    win = torch.hann_window(eff_nfft, dtype=pred_cents.dtype, device=pred_cents.device)
+        p = pred_f * mask_f
+        g = target_f * mask_f
+        win = torch.hann_window(eff_nfft, dtype=torch.float32, device=pred_f.device)
 
-    sp = torch.stft(p, n_fft=eff_nfft, hop_length=eff_hop, win_length=eff_nfft, window=win, return_complex=True)
-    sg = torch.stft(g, n_fft=eff_nfft, hop_length=eff_hop, win_length=eff_nfft, window=win, return_complex=True)
+        sp = torch.stft(p, n_fft=eff_nfft, hop_length=eff_hop, win_length=eff_nfft, window=win, return_complex=True)
+        sg = torch.stft(g, n_fft=eff_nfft, hop_length=eff_hop, win_length=eff_nfft, window=win, return_complex=True)
 
-    freqs = torch.fft.rfftfreq(eff_nfft, d=1.0 / frame_rate_hz).to(pred_cents.device)
-    band = (freqs >= low_hz) & (freqs <= high_hz)
-    if not band.any():
-        return pred_cents.new_tensor(0.0)
+        freqs = torch.fft.rfftfreq(eff_nfft, d=1.0 / frame_rate_hz).to(pred_f.device)
+        band = (freqs >= low_hz) & (freqs <= high_hz)
+        if not band.any():
+            return pred_f.new_tensor(0.0)
 
-    mag_p = sp.abs()[:, band, :]
-    mag_g = sg.abs()[:, band, :]
-    return F.l1_loss(mag_p, mag_g)
+        mag_p = sp.abs()[:, band, :]
+        mag_g = sg.abs()[:, band, :]
+        return F.l1_loss(mag_p, mag_g)
+
+
+def _soft_dice_loss(
+    probs: torch.Tensor, targets: torch.Tensor, eps: float = 1.0
+) -> torch.Tensor:
+    """1D soft Dice loss per sequence to calibrate sparse 100 Hz onset probabilities."""
+    inter = (probs * targets).sum(dim=-1)
+    denom = probs.sum(dim=-1) + targets.sum(dim=-1)
+    return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
+
+
+def _masked_smooth_1d(x: torch.Tensor, mask: torch.Tensor, win_len: int = 35) -> torch.Tensor:
+    """Voiced-masked normalized Hann low-pass average for sustained note DC loss."""
+    t = int(x.shape[-1])
+    k = min(int(win_len) | 1, t if t % 2 == 1 else max(1, t - 1))
+    if k < 3:
+        return x * mask
+    pad = k // 2
+    w = torch.hann_window(k, dtype=torch.float32, device=x.device)
+    w = (w / w.sum().clamp_min(1e-8)).view(1, 1, k)
+    num = F.conv1d((x * mask).unsqueeze(1), w, padding=pad)
+    den = F.conv1d(mask.unsqueeze(1), w, padding=pad).clamp_min(1e-3)
+    return (num / den).squeeze(1) * mask
 
 
 class Stage1Loss(nn.Module):
@@ -87,47 +114,76 @@ class Stage1Loss(nn.Module):
         boundary_target: torch.Tensor,
         center_target: torch.Tensor,
         voiced_mask: torch.Tensor,
+        *,
+        boundary_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        vm = (voiced_mask > 0.5).to(delta_pred.dtype)
+        with torch.amp.autocast(delta_pred.device.type, enabled=False):
+            dp = delta_pred.float()
+            bp = boundary_pred.float()
+            cp = center_pred.float()
+            dt = delta_target.float()
+            bt = boundary_target.float()
+            ct = center_target.float()
+            vm = (voiced_mask.float() > 0.5).to(torch.float32)
 
-        # 1. Expressive Huber loss on delta_cents
-        l_huber = _masked_huber(delta_pred, delta_target, vm, delta=self.cfg.huber_delta_cents)
+            # 1. Expressive Huber loss on delta_cents
+            l_huber = _masked_huber(dp, dt, vm, delta=self.cfg.huber_delta_cents)
 
-        # 2. First and second temporal derivative losses (Δ / Δ²) on contiguous voiced frames
-        if delta_pred.shape[1] >= 2:
-            m1 = vm[:, 1:] * vm[:, :-1]
-            dp1 = delta_pred[:, 1:] - delta_pred[:, :-1]
-            dt1 = delta_target[:, 1:] - delta_target[:, :-1]
-            l_vel = _masked_huber(dp1, dt1, m1, delta=10.0)
-        else:
-            l_vel = delta_pred.new_tensor(0.0)
+            # 2. First and second temporal derivative losses (Δ / Δ²) on contiguous voiced frames
+            if dp.shape[1] >= 2:
+                m1 = vm[:, 1:] * vm[:, :-1]
+                dp1 = dp[:, 1:] - dp[:, :-1]
+                dt1 = dt[:, 1:] - dt[:, :-1]
+                l_vel = _masked_huber(dp1, dt1, m1, delta=10.0)
+            else:
+                l_vel = dp.new_tensor(0.0)
 
-        if delta_pred.shape[1] >= 3:
-            m2 = vm[:, 2:] * vm[:, 1:-1] * vm[:, :-2]
-            dp2 = (delta_pred[:, 2:] - delta_pred[:, 1:-1]) - (delta_pred[:, 1:-1] - delta_pred[:, :-2])
-            dt2 = (delta_target[:, 2:] - delta_target[:, 1:-1]) - (delta_target[:, 1:-1] - delta_target[:, :-2])
-            l_acc = _masked_huber(dp2, dt2, m2, delta=8.0)
-        else:
-            l_acc = delta_pred.new_tensor(0.0)
+            if dp.shape[1] >= 3:
+                m2 = vm[:, 2:] * vm[:, 1:-1] * vm[:, :-2]
+                dp2 = (dp[:, 2:] - dp[:, 1:-1]) - (dp[:, 1:-1] - dp[:, :-2])
+                dt2 = (dt[:, 2:] - dt[:, 1:-1]) - (dt[:, 1:-1] - dt[:, :-2])
+                l_acc = _masked_huber(dp2, dt2, m2, delta=8.0)
+            else:
+                l_acc = dp.new_tensor(0.0)
 
-        # 3. Vibrato-band 1D-STFT spectrum loss
-        l_vib = _vibrato_stft_loss(delta_pred, delta_target, vm)
+            # 3. Vibrato-band 1D-STFT spectrum loss
+            l_vib = _vibrato_stft_loss(dp, dt, vm)
 
-        # 4. Note boundary BCE loss (clamped for AMP safety)
-        b_clamped = boundary_pred.clamp(1e-5, 1.0 - 1e-5)
-        l_bnd = F.binary_cross_entropy(b_clamped, boundary_target.clamp(0.0, 1.0))
+            # 4. Note boundary loss (pos-weighted BCEWithLogits + optional Soft-Dice in FP32)
+            bt_c = bt.clamp(0.0, 1.0)
+            logits = (
+                boundary_logits.float()
+                if boundary_logits is not None
+                else torch.logit(bp.clamp(1e-5, 1.0 - 1e-5))
+            )
+            pos_w = logits.new_tensor(float(self.cfg.boundary_pos_weight))
+            l_bce = F.binary_cross_entropy_with_logits(logits, bt_c, pos_weight=pos_w)
+            probs = torch.sigmoid(logits) if boundary_logits is not None else bp.clamp(0.0, 1.0)
+            if float(self.cfg.boundary_dice_weight) > 0.0:
+                l_bnd = l_bce + float(self.cfg.boundary_dice_weight) * _soft_dice_loss(probs, bt_c)
+            else:
+                l_bnd = l_bce
 
-        # 5. Note center delta Huber loss
-        l_ctr = _masked_huber(center_pred, center_target, vm, delta=self.cfg.huber_delta_cents)
+            # 5. Note center delta Huber loss
+            l_ctr = _masked_huber(cp, ct, vm, delta=self.cfg.huber_delta_cents)
 
-        total = (
-            l_huber
-            + self.cfg.vel_weight * l_vel
-            + self.cfg.acc_weight * l_acc
-            + self.cfg.vibrato_weight * l_vib
-            + self.cfg.boundary_weight * l_bnd
-            + self.cfg.center_weight * l_ctr
-        )
+            # 6. Sustained note DC consistency loss (prevents under-correction on 15-60c detune)
+            if float(self.cfg.dc_weight) > 0.0 and dp.shape[1] >= 5:
+                dp_dc = _masked_smooth_1d(dp, vm, win_len=35)
+                dt_dc = _masked_smooth_1d(dt, vm, win_len=35)
+                l_dc = _masked_huber(dp_dc, dt_dc, vm, delta=10.0)
+            else:
+                l_dc = dp.new_tensor(0.0)
+
+            total = (
+                l_huber
+                + self.cfg.vel_weight * l_vel
+                + self.cfg.acc_weight * l_acc
+                + self.cfg.vibrato_weight * l_vib
+                + self.cfg.boundary_weight * l_bnd
+                + self.cfg.center_weight * l_ctr
+                + float(self.cfg.dc_weight) * l_dc
+            )
         metrics = {
             "total": float(total.detach().item()),
             "huber": float(l_huber.detach().item()),
@@ -136,6 +192,7 @@ class Stage1Loss(nn.Module):
             "vibrato": float(l_vib.detach().item()),
             "boundary": float(l_bnd.detach().item()),
             "center": float(l_ctr.detach().item()),
+            "dc": float(l_dc.detach().item()),
         }
         return total, metrics
 
@@ -230,49 +287,76 @@ class Stage2UnpairedLoss(nn.Module):
         bgm_chroma: torch.Tensor,
         voiced_mask: torch.Tensor,
         is_identity: torch.Tensor | None = None,
+        *,
+        teacher_model: nn.Module | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         delta1, bnd1, _ = model(features, controls)
-        vm = (voiced_mask > 0.5).to(delta1.dtype)
-        corrected_midi = raw_midi + delta1 / 100.0
+        with torch.amp.autocast(features.device.type, enabled=False):
+            feats2 = apply_delta_to_features(features.float(), delta1.float())
+        delta2, _, _ = model(feats2.to(features.dtype), controls)
+        bnd_ref: torch.Tensor | None = None
+        if teacher_model is not None:
+            with torch.no_grad():
+                _, bnd_ref, _ = teacher_model(features, controls)
 
-        # 1. Harmonic chroma alignment: reward high chord affinity at corrected pitch class.
-        pcs = torch.arange(12, dtype=delta1.dtype, device=delta1.device).view(1, 1, 12)
-        dist = torch.remainder(corrected_midi.unsqueeze(-1) - pcs + 6.0, 12.0) - 6.0
-        soft_pc = torch.exp(-0.5 * (dist / 0.35) ** 2)
-        chroma_norm = bgm_chroma.clamp_min(0.0)
-        chroma_sum = chroma_norm.sum(dim=-1, keepdim=True)
-        has_bgm = (chroma_sum.squeeze(-1) > 1e-6).to(delta1.dtype) * vm
-        chroma_dist = chroma_norm / chroma_sum.clamp_min(1e-6)
-        affinity = (soft_pc * chroma_dist).sum(dim=-1)
-        l_chroma = ((1.0 - affinity) * has_bgm).sum() / has_bgm.sum().clamp_min(1.0)
+        with torch.amp.autocast(features.device.type, enabled=False):
+            d1 = delta1.float()
+            b1 = bnd1.float()
+            d2 = delta2.float()
+            rm = raw_midi.float()
+            ch = bgm_chroma.float()
+            vm = (voiced_mask.float() > 0.5).to(torch.float32)
+            id_t = is_identity.float() if is_identity is not None else None
+            corrected_midi = rm + d1 / 100.0
 
-        # 2. Micro-expression preservation: keep vibrato/jitter velocity intact (penalize over-flattening).
-        l_micro = _vibrato_stft_loss(
-            delta1, torch.zeros_like(delta1), vm
-        )
+            # 1. Harmonic chroma alignment: reward high chord affinity at corrected pitch class.
+            pcs = torch.arange(12, dtype=torch.float32, device=d1.device).view(1, 1, 12)
+            dist = torch.remainder(corrected_midi.unsqueeze(-1) - pcs + 6.0, 12.0) - 6.0
+            soft_pc = torch.exp(-0.5 * (dist / 0.35) ** 2)
+            chroma_norm = ch.clamp_min(0.0)
+            chroma_sum = chroma_norm.sum(dim=-1, keepdim=True)
+            has_bgm = (chroma_sum.squeeze(-1) > 1e-6).to(torch.float32) * vm
+            chroma_dist = chroma_norm / chroma_sum.clamp_min(1e-6)
+            affinity = (soft_pc * chroma_dist).sum(dim=-1)
+            l_chroma = ((1.0 - affinity) * has_bgm).sum() / has_bgm.sum().clamp_min(1.0)
 
-        # 3. Idempotency: f(p + f(p)) -> 0
-        feats2 = apply_delta_to_features(features, delta1)
-        delta2, _, _ = model(feats2, controls)
-        l_idem = _masked_huber(delta2, torch.zeros_like(delta2), vm, delta=10.0)
+            # 2. Micro-expression preservation: keep vibrato/jitter velocity intact (penalize over-flattening).
+            l_micro = _vibrato_stft_loss(d1, torch.zeros_like(d1), vm)
 
-        # 4. Studio zero-harm on clean identity tracks
-        if is_identity is not None and bool((is_identity > 0.5).any()):
-            id_mask = vm * is_identity.unsqueeze(1)
-            l_id = (delta1.abs() * id_mask).sum() / id_mask.sum().clamp_min(1.0)
-        else:
-            l_id = delta1.new_tensor(0.0)
+            # 3. Idempotency: f(p + f(p)) -> 0
+            l_idem = _masked_huber(d2, torch.zeros_like(d2), vm, delta=10.0)
 
-        # 5. Mild sparsity regularizer on note boundary probs
-        l_bnd_reg = (bnd1 ** 2).mean()
+            # 4. Studio zero-harm on clean identity tracks
+            if id_t is not None and bool((id_t > 0.5).any()):
+                id_mask = vm * id_t.unsqueeze(1)
+                l_id = (d1.abs() * id_mask).sum() / id_mask.sum().clamp_min(1.0)
+            else:
+                l_id = d1.new_tensor(0.0)
 
-        total = (
-            self.cfg.chroma_weight * l_chroma
-            + self.cfg.micro_expr_weight * l_micro
-            + self.cfg.idempotency_weight * l_idem
-            + self.cfg.identity_harm_weight * l_id
-            + self.cfg.boundary_reg_weight * l_bnd_reg
-        )
+            # 5. Preserve Stage-1 onset detector via teacher consistency (avoid crushing probs toward 0)
+            if bnd_ref is not None:
+                l_bnd_reg = F.mse_loss(b1, bnd_ref.float())
+            else:
+                l_bnd_reg = (b1 ** 2).mean()
+
+            # 6. Temporal smoothness & excursion penalty to prevent triad-snapping passing tones
+            if d1.shape[1] >= 2:
+                m1 = vm[:, 1:] * vm[:, :-1]
+                dp1 = d1[:, 1:] - d1[:, :-1]
+                l_smooth = _masked_huber(dp1, torch.zeros_like(dp1), m1, delta=5.0)
+            else:
+                l_smooth = d1.new_tensor(0.0)
+            l_excursion = (F.relu(d1.abs() - 135.0) * vm).sum() / vm.sum().clamp_min(1.0)
+
+            total = (
+                self.cfg.chroma_weight * l_chroma
+                + self.cfg.micro_expr_weight * l_micro
+                + self.cfg.idempotency_weight * l_idem
+                + self.cfg.identity_harm_weight * l_id
+                + self.cfg.boundary_reg_weight * l_bnd_reg
+                + 0.15 * l_smooth
+                + 0.25 * l_excursion
+            )
         metrics = {
             "total": float(total.detach().item()),
             "chroma": float(l_chroma.detach().item()),
@@ -280,5 +364,7 @@ class Stage2UnpairedLoss(nn.Module):
             "idempotency": float(l_idem.detach().item()),
             "identity_harm": float(l_id.detach().item()),
             "boundary_reg": float(l_bnd_reg.detach().item()),
+            "smooth": float(l_smooth.detach().item()),
+            "excursion": float(l_excursion.detach().item()),
         }
         return total, metrics

@@ -12,9 +12,31 @@ from voxtune.config import ModelConfig, VoxTuneConfig
 from voxtune.features import (
     CONTROLS_DIM,
     FEATURE_DIM,
+    IDX_REGISTER_REL,
     IDX_SIBILANT_PROB,
     IDX_VOICED_MASK,
 )
+
+
+def _build_hann_lp_kernel(win_len: int) -> torch.Tensor:
+    """Build normalized [1, 1, K] symmetric Hann low-pass kernel for static Conv1d smoothing."""
+    k = max(3, int(win_len) | 1)
+    w = torch.hann_window(k, dtype=torch.float32)
+    w = w / w.sum().clamp_min(1e-8)
+    return w.view(1, 1, k)
+
+
+def _masked_conv1d_smooth(
+    x: torch.Tensor, mask: torch.Tensor, kernel: torch.Tensor
+) -> torch.Tensor:
+    """Voiced-masked normalized 1D Hann low-pass smoothing using static ops only."""
+    pad = kernel.shape[-1] // 2
+    k = kernel.to(device=x.device, dtype=x.dtype)
+    xm = (x * mask).unsqueeze(1)
+    m = mask.unsqueeze(1)
+    num = F.conv1d(xm, k, padding=pad)
+    den = F.conv1d(m, k, padding=pad).clamp_min(1e-3)
+    return (num / den).squeeze(1) * mask
 
 
 class FiLM(nn.Module):
@@ -207,6 +229,9 @@ class VoxTuneNet(nn.Module):
         sibilant_attenuation: float = 0.85,
         dropout: float = 0.05,
         max_seq_len: int = 2048,
+        factorized_head: bool = False,
+        soft_deadzone_cents: float = 4.5,
+        residual_trim_max_cents: float = 35.0,
     ) -> None:
         super().__init__()
         if len(convnext_dilations) != n_convnext_blocks:
@@ -219,6 +244,9 @@ class VoxTuneNet(nn.Module):
         self.d_model = d_model
         self.max_delta_cents = float(max_delta_cents)
         self.sibilant_attenuation = float(sibilant_attenuation)
+        self.factorized_head = bool(factorized_head)
+        self.soft_deadzone_cents = float(soft_deadzone_cents)
+        self.residual_trim_max_cents = float(residual_trim_max_cents)
 
         # Input projection includes control broadcast for immediate conditioning.
         self.input_proj = nn.Linear(in_features + controls_dim, d_model)
@@ -262,9 +290,17 @@ class VoxTuneNet(nn.Module):
         nn.init.normal_(self.center_head.weight, mean=0.0, std=0.0005)
         nn.init.zeros_(self.center_head.bias)
 
-    def forward(
+        if self.factorized_head:
+            self.glide_gate_head = nn.Linear(d_model, 1)
+            nn.init.zeros_(self.glide_gate_head.weight)
+            nn.init.constant_(self.glide_gate_head.bias, 1.0)
+            self.register_buffer("vib_lp_kernel", _build_hann_lp_kernel(27), persistent=False)
+            self.register_buffer("dc_lp_kernel", _build_hann_lp_kernel(55), persistent=False)
+
+    def forward_with_logits(
         self, features: torch.Tensor, controls: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run backbone and heads, returning raw pre-sigmoid `boundary_logits`."""
         # features: [B, T, 36], controls: [B, 4]
         t = features.shape[1]
         ctrl_clamped = controls.clamp(0.0, 1.0)
@@ -283,20 +319,67 @@ class VoxTuneNet(nn.Module):
         sibilant_prob = features[:, :, IDX_SIBILANT_PROB].clamp(0.0, 1.0)
         pitch_amount = ctrl_clamped[:, 0:1]
 
-        delta_cents = (
-            self.max_delta_cents
-            * torch.tanh(self.pitch_head(h).squeeze(-1))
-            * pitch_amount
-            * voiced_mask
-            * (1.0 - self.sibilant_attenuation * sibilant_prob)
-        )
-        note_boundary_probs = torch.sigmoid(self.boundary_head(h).squeeze(-1))
+        boundary_logits = self.boundary_head(h).squeeze(-1)
         note_center_delta_cents = (
             self.max_delta_cents
             * torch.tanh(self.center_head(h).squeeze(-1))
             * voiced_mask
         )
-        return delta_cents, note_boundary_probs, note_center_delta_cents
+
+        if not self.factorized_head:
+            delta_cents = (
+                self.max_delta_cents
+                * torch.tanh(self.pitch_head(h).squeeze(-1))
+                * pitch_amount
+                * voiced_mask
+                * (1.0 - self.sibilant_attenuation * sibilant_prob)
+            )
+            return delta_cents, boundary_logits, note_center_delta_cents
+
+        pitch_speed = ctrl_clamped[:, 1:2]
+        high_support = ctrl_clamped[:, 2:3]
+        vib_preserve = ctrl_clamped[:, 3:4]
+
+        # Decompose instantaneous error e(t) = -center_delta(t) into DC + transient glide + >3.7 Hz vibrato
+        err_c = -note_center_delta_cents
+        slow_dev = _masked_conv1d_smooth(err_c, voiced_mask, self.vib_lp_kernel)
+        vib_dev = (err_c - slow_dev) * voiced_mask
+        dc_dev = _masked_conv1d_smooth(slow_dev, voiced_mask, self.dc_lp_kernel)
+        transient_glide = (slow_dev - dc_dev) * voiced_mask
+
+        # FP16-overflow-safe smooth studio zero-harm deadzone: u in [0, 32] -> u^2 <= 1024 << 65504
+        tau_dz = max(self.soft_deadzone_cents, 0.5)
+        u = (dc_dev.abs() / tau_dz).clamp(0.0, 32.0)
+        u2 = u * u
+        dz_gate = u2 / (u2 + 1.0)
+
+        glide_gate = torch.sigmoid(self.glide_gate_head(h).squeeze(-1))
+        glide_keep = (1.0 - pitch_speed) * glide_gate
+        residual_trim = self.residual_trim_max_cents * torch.tanh(self.pitch_head(h).squeeze(-1))
+
+        base_corr = (
+            -dz_gate * dc_dev
+            - (1.0 - glide_keep) * dz_gate * transient_glide
+            - (1.0 - vib_preserve) * vib_dev
+            + dz_gate * residual_trim
+        )
+        reg_pos = features[:, :, IDX_REGISTER_REL].clamp(0.0, 1.5)
+        eff_amount = (pitch_amount * (1.0 + 0.35 * (high_support - 0.5) * reg_pos)).clamp(0.0, 1.20)
+        delta_cents = (
+            base_corr.clamp(-self.max_delta_cents, self.max_delta_cents)
+            * eff_amount
+            * voiced_mask
+            * (1.0 - self.sibilant_attenuation * sibilant_prob)
+        ).clamp(-self.max_delta_cents, self.max_delta_cents)
+        return delta_cents, boundary_logits, note_center_delta_cents
+
+    def forward(
+        self, features: torch.Tensor, controls: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        delta_cents, boundary_logits, note_center_delta_cents = self.forward_with_logits(
+            features, controls
+        )
+        return delta_cents, torch.sigmoid(boundary_logits), note_center_delta_cents
 
 
 def build_model(cfg: VoxTuneConfig | ModelConfig | None = None) -> VoxTuneNet:
@@ -332,6 +415,9 @@ def build_model(cfg: VoxTuneConfig | ModelConfig | None = None) -> VoxTuneNet:
         sibilant_attenuation=m.sibilant_attenuation,
         dropout=m.dropout,
         max_seq_len=max_seq_len,
+        factorized_head=m.factorized_head,
+        soft_deadzone_cents=m.soft_deadzone_cents,
+        residual_trim_max_cents=m.residual_trim_max_cents,
     )
 
 

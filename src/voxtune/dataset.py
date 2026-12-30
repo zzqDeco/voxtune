@@ -76,6 +76,96 @@ def build_boundary_and_center_targets(
     return bounds, centers
 
 
+def _smooth_1d_hann(x: torch.Tensor, win_len: int = 25) -> torch.Tensor:
+    """Zero-phase Hann low-pass smoother for separating glide vs vibrato."""
+    t = int(x.shape[0])
+    if t < 3:
+        return x
+    k = min(win_len | 1, t if t % 2 == 1 else t - 1)
+    if k < 3:
+        return x
+    pad = k // 2
+    win = torch.hann_window(k, dtype=x.dtype, device=x.device)
+    win = (win / win.sum().clamp_min(1e-8)).view(1, 1, k)
+    padded = torch.nn.functional.pad(x.view(1, 1, t), (pad, pad), mode="replicate")
+    return torch.nn.functional.conv1d(padded, win).view(t)
+
+
+def canonicalize_target_midi_to_centers(
+    tgt_midi: np.ndarray,
+    center_midi: np.ndarray,
+    max_bias_st: float = 0.45,
+) -> np.ndarray:
+    """Remove per-note steady-state DC drift from studio targets while preserving vibrato & glide."""
+    out = tgt_midi.astype(np.float32).copy()
+    n = min(out.shape[0], center_midi.shape[0])
+    i = 0
+    while i < n:
+        c_val = float(center_midi[i])
+        if c_val <= 0.0:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and abs(float(center_midi[j]) - c_val) < 1e-3:
+            j += 1
+        span_m = out[i:j]
+        valid = span_m > 0.0
+        if int(valid.sum()) >= 4:
+            bias = float(np.median(span_m[valid] - c_val))
+            if abs(bias) <= max_bias_st:
+                out[i:j] = np.where(valid, span_m - bias, 0.0).astype(np.float32)
+        i = j
+    return out
+
+
+def compute_control_conditioned_delta_target(
+    raw_midi_t: torch.Tensor,
+    tgt_midi_t: torch.Tensor,
+    center_t: torch.Tensor,
+    voiced_t: torch.Tensor,
+    register_rel: torch.Tensor,
+    sibilant_prob: torch.Tensor,
+    controls: torch.Tensor,
+    *,
+    is_identity: bool = False,
+) -> torch.Tensor:
+    """Compute target delta_cents conditioned on `[amount, speed, high_support, vib_preserve]`."""
+    pitch_amount = float(controls[0].item())
+    pitch_speed = float(controls[1].item())
+    high_support = float(controls[2].item())
+    vib_preserve = float(controls[3].item())
+    both_voiced = (raw_midi_t > 0.0) & (tgt_midi_t > 0.0) & (voiced_t > 0.5)
+    if is_identity or pitch_amount <= 0.0:
+        return torch.zeros_like(raw_midi_t)
+
+    # Decompose residual around note center into DC drift (removed), transient glide, and >3.7 Hz vibrato.
+    has_center = both_voiced & (center_t > 0.0)
+    resid_from_center = torch.where(has_center, tgt_midi_t - center_t, torch.zeros_like(tgt_midi_t))
+    slow_27 = _smooth_1d_hann(resid_from_center, win_len=27)
+    dc_55 = _smooth_1d_hann(slow_27, win_len=55)
+    glide_st = slow_27 - dc_55
+    vib_st = resid_from_center - slow_27
+
+    smooth_tgt = _smooth_1d_hann(tgt_midi_t, win_len=27)
+    vib_no_center = torch.where(both_voiced, tgt_midi_t - smooth_tgt, torch.zeros_like(tgt_midi_t))
+
+    glide_keep = 1.0 - 0.85 * max(0.0, (pitch_speed - 0.25) / 0.75)
+    eff_with_center = center_t + glide_keep * glide_st + vib_preserve * vib_st
+    eff_without_center = smooth_tgt + vib_preserve * vib_no_center
+    eff_tgt_midi = torch.where(has_center, eff_with_center, eff_without_center)
+
+    reg_pos = register_rel.clamp(0.0, 1.5)
+    eff_amount = torch.clamp(
+        pitch_amount * (1.0 + 0.35 * (high_support - 0.5) * reg_pos), 0.0, 1.20
+    )
+    delta_target = torch.where(
+        both_voiced,
+        ((eff_tgt_midi - raw_midi_t) * 100.0).clamp(-300.0, 300.0),
+        torch.zeros_like(raw_midi_t),
+    )
+    return delta_target * eff_amount * (1.0 - 0.85 * sibilant_prob)
+
+
 def _crop_or_pad_1d(arr: np.ndarray, start: int, length: int) -> np.ndarray:
     end = start + length
     if arr.shape[0] >= end:
@@ -111,6 +201,7 @@ class VoxTuneShardDataset(Dataset):
         identity_ratio: float = 0.25,
         ref_dropout_prob: float = 0.50,
         transpose_range_st: int = 5,
+        guide_ref_aug_prob: float = 0.0,
         is_train: bool = True,
         seed: int = 42,
         residual_bank: RealResidualBank | None = None,
@@ -120,6 +211,7 @@ class VoxTuneShardDataset(Dataset):
         self.identity_ratio = float(identity_ratio)
         self.ref_dropout_prob = float(ref_dropout_prob)
         self.transpose_range_st = int(transpose_range_st)
+        self.guide_ref_aug_prob = float(guide_ref_aug_prob)
         self.is_train = is_train
         self.rng = random.Random(seed)
         self.residual_bank = residual_bank
@@ -160,10 +252,28 @@ class VoxTuneShardDataset(Dataset):
             ref_f0 = _crop_or_pad_1d(ref_f0, start, self.window_frames)
             ref_conf = _crop_or_pad_1d(ref_conf, start, self.window_frames)
 
-        # 25% zero-detune identity sample: feed clean studio target as input.
+        # Canonicalize studio target note medians strictly to musical note centers
+        tgt_midi_orig = hz_to_midi(torch.from_numpy(target_f0)).numpy()
+        tgt_midi_canon = canonicalize_target_midi_to_centers(tgt_midi_orig, center_midi)
+        target_f0 = midi_to_hz(torch.from_numpy(tgt_midi_canon)).numpy().astype(np.float32)
+
+        # Pure zero-detune identity sample: feed center-canonicalized studio target as input.
         is_identity = self.is_train and (self.rng.random() < self.identity_ratio)
         if is_identity:
             raw_f0 = target_f0.copy()
+
+        # Optional aligned guide-vocal reference F0 augmentation (improves ref_f0 tracking)
+        if (
+            self.is_train
+            and ref_f0 is None
+            and not is_identity
+            and self.guide_ref_aug_prob > 0.0
+            and self.rng.random() < self.guide_ref_aug_prob
+        ):
+            jitter_st = self.rng.uniform(-0.03, 0.03)
+            g_midi = np.where(tgt_midi_canon > 0.0, tgt_midi_canon + jitter_st, 0.0).astype(np.float32)
+            ref_f0 = midi_to_hz(torch.from_numpy(g_midi)).numpy().astype(np.float32)
+            ref_conf = np.where(ref_f0 > 0.0, 0.88, 0.0).astype(np.float32)
 
         # Transposition augmentation keeping pitch + chroma strictly equivariant.
         shift_st = 0
@@ -183,13 +293,24 @@ class VoxTuneShardDataset(Dataset):
 
         # Sample controls [pitch_amount, pitch_speed, high_note_support, vibrato_preserve].
         if self.is_train:
-            pitch_amount = self.rng.choice([1.0, 1.0, 0.85, 0.65, 0.4, 0.0])
-            pitch_speed = self.rng.uniform(0.2, 1.0)
-            high_support = self.rng.uniform(0.0, 1.0)
-            vib_preserve = self.rng.uniform(0.0, 1.0)
+            r_mode = self.rng.random()
+            if r_mode < 0.35:
+                pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.35, 0.5, 1.0
+            elif r_mode < 0.50:
+                pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 1.0, 0.5, 0.0
+            elif r_mode < 0.60:
+                pitch_amount = 0.0
+                pitch_speed = self.rng.uniform(0.0, 1.0)
+                high_support = self.rng.uniform(0.0, 1.0)
+                vib_preserve = self.rng.uniform(0.0, 1.0)
+            else:
+                pitch_amount = self.rng.uniform(0.35, 1.0)
+                pitch_speed = self.rng.uniform(0.1, 1.0)
+                high_support = self.rng.uniform(0.0, 1.0)
+                vib_preserve = self.rng.uniform(0.0, 1.0)
             ref_drop = self.rng.random() < self.ref_dropout_prob
         else:
-            pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.7, 0.5, 0.7
+            pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.35, 0.5, 1.0
             ref_drop = False
 
         controls = torch.tensor(
@@ -211,20 +332,19 @@ class VoxTuneShardDataset(Dataset):
         raw_midi_t = hz_to_midi(torch.from_numpy(raw_f0))
         tgt_midi_t = hz_to_midi(torch.from_numpy(target_f0))
         voiced_t = feats[:, IDX_VOICED_MASK]
-        both_voiced = (raw_midi_t > 0.0) & (tgt_midi_t > 0.0) & (voiced_t > 0.5)
-
-        if is_identity:
-            delta_target = torch.zeros(self.window_frames, dtype=torch.float32)
-        else:
-            delta_target = torch.where(
-                both_voiced,
-                ((tgt_midi_t - raw_midi_t) * 100.0).clamp(-300.0, 300.0),
-                torch.zeros_like(raw_midi_t),
-            )
-        # Scale ground-truth correction by pitch_amount and sibilant attenuation
-        delta_target = delta_target * pitch_amount * (1.0 - 0.85 * feats[:, 9])
-
         center_t = torch.from_numpy(center_midi)
+
+        delta_target = compute_control_conditioned_delta_target(
+            raw_midi_t=raw_midi_t,
+            tgt_midi_t=tgt_midi_t,
+            center_t=center_t,
+            voiced_t=voiced_t,
+            register_rel=feats[:, 1],
+            sibilant_prob=feats[:, 9],
+            controls=controls,
+            is_identity=is_identity,
+        )
+
         center_valid = (center_t > 0.0) & (raw_midi_t > 0.0) & (voiced_t > 0.5)
         center_delta = torch.where(
             center_valid,
@@ -364,6 +484,7 @@ def load_vocadito_benchmark(
     vocadito_root: str | Path,
     sample_rate: int = 48000,
     hop_length: int = 480,
+    align_concert_pitch: bool = True,
 ) -> list[dict[str, Any]]:
     """Load vocadito tracks for the 100% Zero-Sim Benchmark."""
     root = Path(vocadito_root)
@@ -393,7 +514,30 @@ def load_vocadito_benchmark(
 
         n_frames = max(1, int(round(wav.shape[0] / float(hop_length))))
         f0_np, voiced_np = parse_vocadito_f0_csv(f0_path, n_frames)
-        notes = parse_vocadito_notes_csv(note_candidates[0])
+        raw_notes = parse_vocadito_notes_csv(note_candidates[0])
+        if align_concert_pitch and raw_notes:
+            weights = np.array(
+                [max(1, seg.end_frame - seg.start_frame) for seg in raw_notes], dtype=np.float64
+            )
+            pitches = np.array([seg.pitch_midi for seg in raw_notes], dtype=np.float64)
+            angles = 2.0 * np.pi * pitches
+            delta_track = float(
+                np.arctan2(np.sum(weights * np.sin(angles)), np.sum(weights * np.cos(angles)))
+                / (2.0 * np.pi)
+            )
+            factor = float(2.0 ** (-delta_track / 12.0))
+            f0_np = np.where(f0_np > 0.0, f0_np * factor, 0.0).astype(np.float32)
+            notes = [
+                NoteSegment(
+                    seg.start_frame,
+                    seg.end_frame,
+                    float(np.round(seg.pitch_midi - delta_track)),
+                )
+                for seg in raw_notes
+            ]
+        else:
+            notes = raw_notes
+
         bounds, center_midi = build_boundary_and_center_targets(n_frames, notes)
         log_rms, sib = compute_rms_and_sibilance(wav, sample_rate, hop_length, n_frames)
         chroma = synthesize_chord_chroma_from_midi(
@@ -413,6 +557,103 @@ def load_vocadito_benchmark(
             }
         )
     return items
+
+
+def canonicalize_clean_f0_to_12tet(
+    raw_f0_hz: np.ndarray,
+    conf: np.ndarray,
+    log_rms_norm: np.ndarray | None = None,
+    sibilant_prob: np.ndarray | None = None,
+    voicing_conf_threshold: float = 0.35,
+    max_bias_st: float = 0.50,
+) -> np.ndarray:
+    """Shift per-note steady medians onto 12-TET centers while preserving vibrato and transient glides."""
+    from voxtune.streaming_sources import segment_notes_from_f0
+
+    f0 = np.asarray(raw_f0_hz, dtype=np.float32)
+    c = np.asarray(conf, dtype=np.float32)
+    n = f0.shape[0]
+    if n == 0:
+        return f0.copy()
+    raw_midi = hz_to_midi(torch.from_numpy(f0)).numpy().astype(np.float32)
+    vm = (f0 > 0.0) & np.isfinite(f0) & (c >= float(voicing_conf_threshold))
+    if not np.any(vm):
+        return f0.copy()
+
+    notes = segment_notes_from_f0(
+        raw_midi,
+        vm.astype(np.float32),
+        log_rms_norm=log_rms_norm,
+        sibilant_prob=sibilant_prob,
+    )
+    _, center_midi = build_boundary_and_center_targets(n, notes)
+    canon_midi = canonicalize_target_midi_to_centers(raw_midi, center_midi, max_bias_st=max_bias_st)
+
+    # Also zero-center any short voiced blips outside segmented notes so every voiced span is 12-TET centered.
+    unseg = vm & (center_midi <= 0.0)
+    i = 0
+    while i < n:
+        if not unseg[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and unseg[j]:
+            j += 1
+        span = canon_midi[i:j]
+        valid = span > 0.0
+        if np.any(valid):
+            med = float(np.median(span[valid]))
+            bias = med - float(np.round(med))
+            if abs(bias) <= max_bias_st:
+                canon_midi[i:j] = np.where(valid, span - bias, 0.0).astype(np.float32)
+        i = j
+
+    out_hz = midi_to_hz(torch.from_numpy(canon_midi)).numpy().astype(np.float32)
+    return np.where(f0 > 0.0, out_hz, 0.0).astype(np.float32)
+
+
+def load_studio_clean_eval_shards(
+    clean_dir: str | Path,
+    canonicalize_centers: bool = True,
+) -> list[dict[str, Any]]:
+    """Load clean uncorrupted studio `.npz` tracks for the `< 4.0 cents` Zero-Harm Gate."""
+    root = Path(clean_dir)
+    if not root.is_dir():
+        return []
+    tracks: list[dict[str, Any]] = []
+    for npz_p in sorted(root.glob("*.npz")):
+        try:
+            data = np.load(npz_p, allow_pickle=False)
+            raw_f0 = data["raw_f0_hz"].astype(np.float32)
+            conf = data["fcpe_conf"].astype(np.float32)
+            chroma = data["bgm_chroma"].astype(np.float32)
+            log_rms = data["log_rms_norm"].astype(np.float32)
+            sib = data["sibilant_prob"].astype(np.float32)
+            chroma_t = torch.from_numpy(chroma)
+            if canonicalize_centers:
+                orig_midi = hz_to_midi(torch.from_numpy(raw_f0))
+                raw_f0 = canonicalize_clean_f0_to_12tet(
+                    raw_f0, conf, log_rms_norm=log_rms, sibilant_prob=sib
+                )
+                canon_midi = hz_to_midi(torch.from_numpy(raw_f0))
+                valid = (orig_midi > 0.0) & (canon_midi > 0.0)
+                if bool(valid.any()):
+                    global_bias_st = float(torch.median(orig_midi[valid] - canon_midi[valid]).item())
+                    if abs(global_bias_st) > 1e-4 and abs(global_bias_st) <= 0.50:
+                        chroma_t = transpose_chroma_12d(chroma_t, -global_bias_st)
+            tracks.append(
+                {
+                    "track_id": npz_p.stem,
+                    "f0_hz": torch.from_numpy(raw_f0),
+                    "conf": torch.from_numpy(conf),
+                    "bgm_chroma": chroma_t,
+                    "log_rms_norm": torch.from_numpy(log_rms),
+                    "sibilant_prob": torch.from_numpy(sib),
+                }
+            )
+        except Exception:
+            continue
+    return tracks
 
 
 def generate_synthetic_shard(

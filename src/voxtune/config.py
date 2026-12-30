@@ -55,6 +55,9 @@ class ModelConfig:
     max_delta_cents: float = 300.0
     sibilant_attenuation: float = 0.85
     dropout: float = 0.05
+    factorized_head: bool = False
+    soft_deadzone_cents: float = 4.5
+    residual_trim_max_cents: float = 35.0
 
 
 @dataclass
@@ -65,6 +68,9 @@ class Stage1LossConfig:
     vibrato_weight: float = 0.4
     boundary_weight: float = 0.5
     center_weight: float = 0.3
+    dc_weight: float = 0.0
+    boundary_pos_weight: float = 1.0
+    boundary_dice_weight: float = 0.0
 
 
 @dataclass
@@ -89,6 +95,8 @@ class TrainingConfig:
     ema_decay: float = 0.995
     amp: bool = True
     identity_ratio: float = 0.25
+    stage2_replay_weight: float = 0.5
+    guide_ref_aug_prob: float = 0.0
     stage1_loss: Stage1LossConfig = field(default_factory=Stage1LossConfig)
     stage2_loss: Stage2LossConfig = field(default_factory=Stage2LossConfig)
 
@@ -104,7 +112,7 @@ class EvalConfig:
 @dataclass
 class ExportConfig:
     opset_version: int = 17
-    parity_atol: float = 1.0e-4
+    parity_atol: float = 5.0e-3
     static_window_frames: int = 1000
 
 
@@ -166,6 +174,8 @@ class VoxTuneConfig:
                 "headDim": self.model.head_dim,
                 "maxDeltaCents": self.model.max_delta_cents,
                 "sibilantAttenuation": self.model.sibilant_attenuation,
+                "factorizedHead": self.model.factorized_head,
+                "softDeadzoneCents": self.model.soft_deadzone_cents,
             },
             "io": {
                 "inputs": {

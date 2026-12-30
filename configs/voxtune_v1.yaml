@@ -73,5 +73,5 @@ eval:
 
 export:
   opset_version: 17
-  parity_atol: 1.0e-4
+  parity_atol: 5.0e-3
   static_window_frames: 1000

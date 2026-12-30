@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voxtune"
-version = "0.1.0"
+version = "1.1.0"
 description = "Chord- and Reference-Aware Neural Expressive Pitch Correction & Note Segmentation"
 readme = "README.md"
 license = {text = "Apache-2.0"}
