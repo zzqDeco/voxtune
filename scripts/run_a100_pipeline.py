@@ -147,6 +147,7 @@ def main() -> int:
         for fname in (
             "best.pt",
             "best_stage1.pt",
+            "stage1_last.pt",
             "stage2_best.pt",
             "train_summary.json",
             "zero_sim_report.json",

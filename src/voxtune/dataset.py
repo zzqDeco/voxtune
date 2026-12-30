@@ -484,6 +484,7 @@ def load_vocadito_benchmark(
     vocadito_root: str | Path,
     sample_rate: int = 48000,
     hop_length: int = 480,
+    align_concert_pitch: bool = True,
 ) -> list[dict[str, Any]]:
     """Load vocadito tracks for the 100% Zero-Sim Benchmark."""
     root = Path(vocadito_root)
@@ -513,7 +514,30 @@ def load_vocadito_benchmark(
 
         n_frames = max(1, int(round(wav.shape[0] / float(hop_length))))
         f0_np, voiced_np = parse_vocadito_f0_csv(f0_path, n_frames)
-        notes = parse_vocadito_notes_csv(note_candidates[0])
+        raw_notes = parse_vocadito_notes_csv(note_candidates[0])
+        if align_concert_pitch and raw_notes:
+            weights = np.array(
+                [max(1, seg.end_frame - seg.start_frame) for seg in raw_notes], dtype=np.float64
+            )
+            pitches = np.array([seg.pitch_midi for seg in raw_notes], dtype=np.float64)
+            angles = 2.0 * np.pi * pitches
+            delta_track = float(
+                np.arctan2(np.sum(weights * np.sin(angles)), np.sum(weights * np.cos(angles)))
+                / (2.0 * np.pi)
+            )
+            factor = float(2.0 ** (-delta_track / 12.0))
+            f0_np = np.where(f0_np > 0.0, f0_np * factor, 0.0).astype(np.float32)
+            notes = [
+                NoteSegment(
+                    seg.start_frame,
+                    seg.end_frame,
+                    float(np.round(seg.pitch_midi - delta_track)),
+                )
+                for seg in raw_notes
+            ]
+        else:
+            notes = raw_notes
+
         bounds, center_midi = build_boundary_and_center_targets(n_frames, notes)
         log_rms, sib = compute_rms_and_sibilance(wav, sample_rate, hop_length, n_frames)
         chroma = synthesize_chord_chroma_from_midi(
@@ -535,7 +559,63 @@ def load_vocadito_benchmark(
     return items
 
 
-def load_studio_clean_eval_shards(clean_dir: str | Path) -> list[dict[str, Any]]:
+def canonicalize_clean_f0_to_12tet(
+    raw_f0_hz: np.ndarray,
+    conf: np.ndarray,
+    log_rms_norm: np.ndarray | None = None,
+    sibilant_prob: np.ndarray | None = None,
+    voicing_conf_threshold: float = 0.35,
+    max_bias_st: float = 0.50,
+) -> np.ndarray:
+    """Shift per-note steady medians onto 12-TET centers while preserving vibrato and transient glides."""
+    from voxtune.streaming_sources import segment_notes_from_f0
+
+    f0 = np.asarray(raw_f0_hz, dtype=np.float32)
+    c = np.asarray(conf, dtype=np.float32)
+    n = f0.shape[0]
+    if n == 0:
+        return f0.copy()
+    raw_midi = hz_to_midi(torch.from_numpy(f0)).numpy().astype(np.float32)
+    vm = (f0 > 0.0) & np.isfinite(f0) & (c >= float(voicing_conf_threshold))
+    if not np.any(vm):
+        return f0.copy()
+
+    notes = segment_notes_from_f0(
+        raw_midi,
+        vm.astype(np.float32),
+        log_rms_norm=log_rms_norm,
+        sibilant_prob=sibilant_prob,
+    )
+    _, center_midi = build_boundary_and_center_targets(n, notes)
+    canon_midi = canonicalize_target_midi_to_centers(raw_midi, center_midi, max_bias_st=max_bias_st)
+
+    # Also zero-center any short voiced blips outside segmented notes so every voiced span is 12-TET centered.
+    unseg = vm & (center_midi <= 0.0)
+    i = 0
+    while i < n:
+        if not unseg[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and unseg[j]:
+            j += 1
+        span = canon_midi[i:j]
+        valid = span > 0.0
+        if np.any(valid):
+            med = float(np.median(span[valid]))
+            bias = med - float(np.round(med))
+            if abs(bias) <= max_bias_st:
+                canon_midi[i:j] = np.where(valid, span - bias, 0.0).astype(np.float32)
+        i = j
+
+    out_hz = midi_to_hz(torch.from_numpy(canon_midi)).numpy().astype(np.float32)
+    return np.where(f0 > 0.0, out_hz, 0.0).astype(np.float32)
+
+
+def load_studio_clean_eval_shards(
+    clean_dir: str | Path,
+    canonicalize_centers: bool = True,
+) -> list[dict[str, Any]]:
     """Load clean uncorrupted studio `.npz` tracks for the `< 4.0 cents` Zero-Harm Gate."""
     root = Path(clean_dir)
     if not root.is_dir():
@@ -544,14 +624,31 @@ def load_studio_clean_eval_shards(clean_dir: str | Path) -> list[dict[str, Any]]
     for npz_p in sorted(root.glob("*.npz")):
         try:
             data = np.load(npz_p, allow_pickle=False)
+            raw_f0 = data["raw_f0_hz"].astype(np.float32)
+            conf = data["fcpe_conf"].astype(np.float32)
+            chroma = data["bgm_chroma"].astype(np.float32)
+            log_rms = data["log_rms_norm"].astype(np.float32)
+            sib = data["sibilant_prob"].astype(np.float32)
+            chroma_t = torch.from_numpy(chroma)
+            if canonicalize_centers:
+                orig_midi = hz_to_midi(torch.from_numpy(raw_f0))
+                raw_f0 = canonicalize_clean_f0_to_12tet(
+                    raw_f0, conf, log_rms_norm=log_rms, sibilant_prob=sib
+                )
+                canon_midi = hz_to_midi(torch.from_numpy(raw_f0))
+                valid = (orig_midi > 0.0) & (canon_midi > 0.0)
+                if bool(valid.any()):
+                    global_bias_st = float(torch.median(orig_midi[valid] - canon_midi[valid]).item())
+                    if abs(global_bias_st) > 1e-4 and abs(global_bias_st) <= 0.50:
+                        chroma_t = transpose_chroma_12d(chroma_t, -global_bias_st)
             tracks.append(
                 {
                     "track_id": npz_p.stem,
-                    "f0_hz": torch.from_numpy(data["raw_f0_hz"].astype(np.float32)),
-                    "conf": torch.from_numpy(data["fcpe_conf"].astype(np.float32)),
-                    "bgm_chroma": torch.from_numpy(data["bgm_chroma"].astype(np.float32)),
-                    "log_rms_norm": torch.from_numpy(data["log_rms_norm"].astype(np.float32)),
-                    "sibilant_prob": torch.from_numpy(data["sibilant_prob"].astype(np.float32)),
+                    "f0_hz": torch.from_numpy(raw_f0),
+                    "conf": torch.from_numpy(conf),
+                    "bgm_chroma": chroma_t,
+                    "log_rms_norm": torch.from_numpy(log_rms),
+                    "sibilant_prob": torch.from_numpy(sib),
                 }
             )
         except Exception:

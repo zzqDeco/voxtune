@@ -361,7 +361,7 @@ class VoxTuneNet(nn.Module):
             -dz_gate * dc_dev
             - (1.0 - glide_keep) * dz_gate * transient_glide
             - (1.0 - vib_preserve) * vib_dev
-            + residual_trim
+            + dz_gate * residual_trim
         )
         reg_pos = features[:, :, IDX_REGISTER_REL].clamp(0.0, 1.5)
         eff_amount = (pitch_amount * (1.0 + 0.35 * (high_support - 0.5) * reg_pos)).clamp(0.0, 1.20)

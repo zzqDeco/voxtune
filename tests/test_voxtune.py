@@ -746,6 +746,12 @@ def test_v1_1_factorized_head_detune_response_deadzone_and_knobs(tmp_path: Path)
         mid = slice(120, 380)
         assert abs(float(d_studio[0, mid].median().item())) < 0.6
 
+        # 2a'. Even with strong non-zero pitch_head (+27c raw residual_trim), dz_gate suppresses studio harm < 3.5c
+        model.pitch_head.bias.fill_(1.0)
+        d_studio_trim, _, _ = model(feats, ctrl_nat)
+        assert float(d_studio_trim[0, mid].abs().median().item()) < 3.5
+        model.pitch_head.bias.zero_()
+
         # 2b. Detuned take: +25c DC + ±18c vibrato
         detune_err = 25.0 + vib_c
         model.center_head = _FixedCenterHead(-detune_err, model.max_delta_cents)
@@ -869,5 +875,80 @@ def test_v1_1_phoneme_ref_align_boundary_dice_and_run_tag_isolation(tmp_path: Pa
         ["queue-and-watch", "--session", "gpu0", "--run-tag", "v1_1", "--mirror-dir", str(tmp_path)]
     )
     assert parsed.run_tag == "v1_1"
+
+
+def test_studio_clean_canonicalization_and_vocadito_concert_alignment(tmp_path: Path) -> None:
+    """Verify studio zero-harm canonicalization preserves vibrato and vocadito aligns concert pitch."""
+    import soundfile as sf
+    from voxtune.dataset import load_studio_clean_eval_shards, load_vocadito_benchmark
+    from voxtune.evaluate import compute_vibrato_band_energy
+    from voxtune.features import hz_to_midi, midi_to_hz
+
+    # 1. Studio clean eval shard with natural singer DC drift (+14c / -12c) + 5.5 Hz vibrato
+    clean_dir = tmp_path / "studio_clean"
+    clean_dir.mkdir()
+    n = 300
+    t_arr = np.arange(n, dtype=np.float32) / 100.0
+    midi_raw = np.zeros(n, dtype=np.float32)
+    midi_raw[10:130] = 60.14 + 0.16 * np.sin(2.0 * np.pi * 5.5 * t_arr[10:130])
+    midi_raw[150:270] = 63.88 + 0.15 * np.sin(2.0 * np.pi * 5.5 * t_arr[150:270])
+    f0_raw = midi_to_hz(torch.from_numpy(midi_raw)).numpy().astype(np.float32)
+    conf = np.where(midi_raw > 0.0, 0.95, 0.0).astype(np.float32)
+    chroma = np.zeros((n, 12), dtype=np.float32)
+    chroma[:, 0] = 1.0
+    np.savez_compressed(
+        clean_dir / "clean_000.npz",
+        raw_f0_hz=f0_raw,
+        fcpe_conf=conf,
+        bgm_chroma=chroma,
+        log_rms_norm=np.where(midi_raw > 0.0, 0.5, -1.0).astype(np.float32),
+        sibilant_prob=np.zeros(n, dtype=np.float32),
+    )
+
+    tracks = load_studio_clean_eval_shards(clean_dir)
+    assert len(tracks) == 1
+    canon_midi = hz_to_midi(tracks[0]["f0_hz"]).numpy()
+    med1 = float(np.median(canon_midi[10:130]))
+    med2 = float(np.median(canon_midi[150:270]))
+    assert abs((med1 - 60.0) * 100.0) < 1.0, f"Note 1 median drifted: {med1}"
+    assert abs((med2 - 64.0) * 100.0) < 1.0, f"Note 2 median drifted: {med2}"
+
+    vm = (midi_raw > 0.0).astype(np.float32)
+    e_raw = compute_vibrato_band_energy(midi_raw, vm)
+    e_canon = compute_vibrato_band_energy(canon_midi, vm)
+    assert e_raw > 1e-3 and (e_canon / e_raw) > 0.95, f"Vibrato energy altered: {e_canon / e_raw:.4f}"
+
+    # 2. Mini vocadito track: global +22c concert offset + genuine (+18c / -24c) relative note errors
+    voc_root = tmp_path / "vocadito"
+    (voc_root / "Audio").mkdir(parents=True)
+    (voc_root / "Annotations" / "F0").mkdir(parents=True)
+    (voc_root / "Annotations" / "Notes").mkdir(parents=True)
+    sr = 48000
+    wav = np.zeros(int(2.2 * sr), dtype=np.float32)
+    sf.write(str(voc_root / "Audio" / "vocadito_1.wav"), wav, sr)
+
+    # Note 1: 0.10-1.00s at 60.22 + 0.18 = 60.40; Note 2: 1.10-2.00s at 62.22 - 0.24 = 61.98
+    m1_hz = float(440.0 * (2.0 ** ((60.40 - 69.0) / 12.0)))
+    m2_hz = float(440.0 * (2.0 ** ((61.98 - 69.0) / 12.0)))
+    with (voc_root / "Annotations" / "Notes" / "vocadito_1_notesA1.csv").open("w", encoding="utf-8") as fh:
+        fh.write(f"0.10,{m1_hz:.4f},0.90\n")
+        fh.write(f"1.10,{m2_hz:.4f},0.90\n")
+    with (voc_root / "Annotations" / "F0" / "vocadito_1_f0.csv").open("w", encoding="utf-8") as fh:
+        for k in range(220):
+            ts = k / 100.0
+            hz = m1_hz if 0.10 <= ts < 1.00 else (m2_hz if 1.10 <= ts < 2.00 else 0.0)
+            fh.write(f"{ts:.3f},{hz:.4f}\n")
+
+    voc_tracks = load_vocadito_benchmark(voc_root, sample_rate=sr, hop_length=480)
+    assert len(voc_tracks) == 1
+    vt = voc_tracks[0]
+    assert [n.pitch_midi for n in vt["notes"]] == [60.0, 62.0]
+    al_midi = hz_to_midi(vt["f0_hz"]).numpy()
+    err1_c = (float(np.median(al_midi[20:90])) - 60.0) * 100.0
+    err2_c = (float(np.median(al_midi[120:190])) - 62.0) * 100.0
+    # Relative intonation spread (60.40 vs 61.98 -> +42c difference, symmetric ±21c around mean) preserved
+    assert abs((err1_c - err2_c) - 42.0) < 2.0
+    assert abs(err1_c) > 15.0 and abs(err2_c) > 15.0
+
 
 

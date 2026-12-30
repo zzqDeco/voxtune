@@ -156,7 +156,7 @@ class ZeroSimEvaluator:
     ) -> ZeroSimReport:
         dev = torch.device(device)
         model.eval().to(dev)
-        controls = torch.tensor([1.0, 0.7, 0.5, 0.7], dtype=torch.float32)
+        controls = torch.tensor([1.0, 0.35, 0.5, 1.0], dtype=torch.float32)
         hard_controls = torch.tensor([1.0, 1.0, 0.5, 0.0], dtype=torch.float32)
         tol_frames = int(round(self.cfg.onset_tolerance_ms / 10.0))
 

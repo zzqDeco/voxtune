@@ -90,7 +90,7 @@ def main() -> None:
     )
 
     candidates: list[tuple[str, Path]] = []
-    for name in ("best_stage1", "stage2_best"):
+    for name in ("best_stage1", "stage1_last", "stage2_best"):
         p = out / f"{name}.pt"
         if p.is_file():
             candidates.append((name, p))

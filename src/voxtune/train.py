@@ -268,6 +268,7 @@ def train_pipeline(
 
     history: list[dict[str, Any]] = []
     best_s1_val_loss = float("inf")
+    best_s1_gated_epoch = 0
     best_s2_val_loss = float("inf")
     resume_stage = 1
     resume_epoch = 0
@@ -275,7 +276,7 @@ def train_pipeline(
     latest_ckpt = out / "latest.pt"
     if not latest_ckpt.is_file() and drive_dir is not None and (drive_dir / "latest.pt").is_file():
         _atomic_copy_file(drive_dir / "latest.pt", latest_ckpt)
-    for aux_name in ("best.pt", "best_stage1.pt", "stage2_best.pt"):
+    for aux_name in ("best.pt", "best_stage1.pt", "stage1_last.pt", "stage2_best.pt"):
         if not (out / aux_name).is_file() and drive_dir is not None and (drive_dir / aux_name).is_file():
             _atomic_copy_file(drive_dir / aux_name, out / aux_name)
 
@@ -288,6 +289,7 @@ def train_pipeline(
             resume_stage = int(resume_state.get("stage", 1))
             resume_epoch = int(resume_state.get("epoch", 0))
             best_s1_val_loss = float(resume_state.get("best_s1_val_loss", float("inf")))
+            best_s1_gated_epoch = int(resume_state.get("best_s1_gated_epoch", 0))
             best_s2_val_loss = float(resume_state.get("best_s2_val_loss", float("inf")))
             history = list(resume_state.get("history", []))
             print(
@@ -369,13 +371,17 @@ def train_pipeline(
                 flush=True,
             )
 
-            improved = (
-                (val_metrics["passed_harm_gate"] and val_metrics["val_loss"] <= best_s1_val_loss)
-                or not (out / "best_stage1.pt").is_file()
-            )
-            if improved:
-                if val_metrics["passed_harm_gate"] or not (out / "best_stage1.pt").is_file():
-                    best_s1_val_loss = val_metrics["val_loss"]
+            if val_metrics["passed_harm_gate"]:
+                should_save_best_s1 = (best_s1_gated_epoch == 0) or (
+                    val_metrics["val_loss"] <= best_s1_val_loss
+                )
+            else:
+                should_save_best_s1 = not (out / "best_stage1.pt").is_file()
+
+            if should_save_best_s1:
+                best_s1_val_loss = val_metrics["val_loss"]
+                if val_metrics["passed_harm_gate"]:
+                    best_s1_gated_epoch = epoch
                 save_checkpoint(
                     out / "best_stage1.pt",
                     model,
@@ -399,6 +405,19 @@ def train_pipeline(
                     drive_ckpt_dir=drive_dir,
                 )
 
+            if epoch == s1_epochs:
+                save_checkpoint(
+                    out / "stage1_last.pt",
+                    model,
+                    ema,
+                    cfg,
+                    stage=1,
+                    epoch=epoch,
+                    val_loss=val_metrics["val_loss"],
+                    extra=val_metrics,
+                    drive_ckpt_dir=drive_dir,
+                )
+
             save_checkpoint(
                 latest_ckpt,
                 model,
@@ -411,6 +430,7 @@ def train_pipeline(
                 scheduler=sched,
                 extra={
                     "best_s1_val_loss": best_s1_val_loss,
+                    "best_s1_gated_epoch": best_s1_gated_epoch,
                     "best_s2_val_loss": best_s2_val_loss,
                     "history": history,
                     **val_metrics,
@@ -418,7 +438,7 @@ def train_pipeline(
                 drive_ckpt_dir=drive_dir,
             )
 
-    # Always reload best_stage1.pt before Stage 2 (fresh transition)
+    # Always reload best_stage1.pt before Stage 2 (guarding against un-converged ep <= 3 fallback)
     s2_start_ep = 1
     if s2_epochs > 0 and stage2_dir is not None and Path(stage2_dir).exists():
         ds_s2 = Stage2UnpairedRealDataset(
@@ -430,6 +450,16 @@ def train_pipeline(
         if len(ds_s2) > 0:
             if resume_state is not None and resume_stage == 2:
                 s2_start_ep = resume_epoch + 1
+            elif s1_epochs >= 10 and best_s1_gated_epoch <= 3 and (out / "stage1_last.pt").is_file():
+                s1_seed = torch.load(str(out / "stage1_last.pt"), map_location=dev, weights_only=False)
+                model.load_state_dict(s1_seed["model_state_dict"])
+                ema.shadow.load_state_dict(s1_seed["ema_state_dict"])
+                best_s1_val_loss = float(s1_seed.get("val_loss", best_s1_val_loss))
+                print(
+                    "[train] WARNING: best_stage1 gated only at ep <= 3; "
+                    f"seeding Stage 2 from converged stage1_last.pt (val_loss={best_s1_val_loss:.4f})",
+                    flush=True,
+                )
             elif (out / "best_stage1.pt").is_file():
                 s1_best = torch.load(str(out / "best_stage1.pt"), map_location=dev, weights_only=False)
                 model.load_state_dict(s1_best["model_state_dict"])
@@ -594,6 +624,7 @@ def train_pipeline(
                         scheduler=sched2,
                         extra={
                             "best_s1_val_loss": best_s1_val_loss,
+                            "best_s1_gated_epoch": best_s1_gated_epoch,
                             "best_s2_val_loss": best_s2_val_loss,
                             "history": history,
                             **val_metrics,
