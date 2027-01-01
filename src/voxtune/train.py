@@ -16,13 +16,14 @@ from torch.utils.data import DataLoader
 
 from voxtune.config import VoxTuneConfig
 from voxtune.dataset import (
+    PublicStemResidualPool,
     Stage2UnpairedRealDataset,
     VoxTuneShardDataset,
     load_studio_clean_eval_shards,
 )
 from voxtune.features import extract_features_100hz
 from voxtune.losses import Stage1Loss, Stage2UnpairedLoss
-from voxtune.model import build_model, count_parameters
+from voxtune.model import VoxTuneNet, build_model, count_parameters
 
 
 def seed_everything(seed: int) -> None:
@@ -108,6 +109,90 @@ def save_checkpoint(
         _atomic_copy_file(p, drive_ckpt_dir / p.name)
 
 
+def load_warm_start_weights(
+    model: VoxTuneNet,
+    ckpt_path: str | Path,
+    *,
+    use_ema: bool = True,
+) -> dict[str, Any]:
+    """Transfer weights from a v1.1 (36-dim) or v1.2 (40-dim) checkpoint into `model`.
+
+    When transferring from a 36-dim v1.1 checkpoint into a 40-dim `causal_ref_adapter=True`
+    v1.2 model, `input_proj.weight` (`[d_model, 40]`) is sliced cleanly along columns
+    `[0..33, 36..39]` into `[d_model, 38]` (34 base features + 4 controls), all ConvNeXt,
+    RoPE MHA, and factorized head weights transfer 1-to-1, and `ref_adapter` remains at
+    zero-output initialization so step-0 predictions match v1.1 no-ref mode bit-for-bit.
+    """
+    payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if isinstance(payload, dict):
+        key = "ema_state_dict" if (use_ema and "ema_state_dict" in payload) else "model_state_dict"
+        src_state = payload[key] if key in payload else payload
+    else:
+        src_state = payload
+
+    dst_state = model.state_dict()
+    copied: list[str] = []
+    sliced: list[str] = []
+    skipped: list[str] = []
+
+    for name, dst_t in dst_state.items():
+        if name not in src_state:
+            skipped.append(name)
+            continue
+        src_t = src_state[name]
+        if src_t.shape == dst_t.shape:
+            dst_state[name] = src_t.to(dtype=dst_t.dtype, device=dst_t.device).clone()
+            copied.append(name)
+        elif (
+            name == "input_proj.weight"
+            and model.causal_ref_adapter
+            and src_t.ndim == 2
+            and dst_t.ndim == 2
+            and src_t.shape[0] == dst_t.shape[0]
+            and src_t.shape[1] == 36 + model.controls_dim
+            and dst_t.shape[1] == 34 + model.controls_dim
+        ):
+            keep_cols = list(range(34)) + list(range(36, 36 + model.controls_dim))
+            dst_state[name] = src_t[:, keep_cols].to(dtype=dst_t.dtype, device=dst_t.device).clone()
+            sliced.append(name)
+        else:
+            skipped.append(name)
+
+    model.load_state_dict(dst_state, strict=True)
+    return {
+        "checkpoint": str(ckpt_path),
+        "copied_tensors": len(copied),
+        "sliced_tensors": sliced,
+        "fresh_init_tensors": len(skipped),
+    }
+
+
+def _build_stage1_optimizer(model: VoxTuneNet, cfg: VoxTuneConfig) -> torch.optim.Optimizer:
+    base_lr = float(cfg.training.lr_stage1)
+    trunk_mult = float(cfg.training.trunk_lr_mult)
+    if not getattr(model, "causal_ref_adapter", False) or abs(trunk_mult - 1.0) < 1e-6:
+        return torch.optim.AdamW(
+            model.parameters(), lr=base_lr, weight_decay=cfg.training.weight_decay
+        )
+
+    fast_params: list[torch.nn.Parameter] = []
+    trunk_params: list[torch.nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.startswith(("ref_adapter.", "center_head.", "pitch_head.", "glide_gate_head.")):
+            fast_params.append(p)
+        else:
+            trunk_params.append(p)
+
+    groups: list[dict[str, Any]] = []
+    if trunk_params:
+        groups.append({"params": trunk_params, "lr": base_lr * trunk_mult})
+    if fast_params:
+        groups.append({"params": fast_params, "lr": base_lr})
+    return torch.optim.AdamW(groups, lr=base_lr, weight_decay=cfg.training.weight_decay)
+
+
 @torch.no_grad()
 def _evaluate_ema(
     ema_model: nn.Module,
@@ -151,7 +236,12 @@ def _evaluate_ema(
     ctrl_eval = torch.tensor([[1.0, 0.35, 0.5, 1.0]], dtype=torch.float32, device=dev)
     for tr in studio_clean_tracks:
         feats_t = extract_features_100hz(
-            tr["f0_hz"], tr["conf"], tr.get("bgm_chroma"), tr.get("log_rms_norm"), tr.get("sibilant_prob")
+            tr["f0_hz"],
+            tr["conf"],
+            tr.get("bgm_chroma"),
+            tr.get("log_rms_norm"),
+            tr.get("sibilant_prob"),
+            feature_dim=cfg.features.dim,
         )
         t_len = feats_t.shape[0]
         if t_len > win_t:
@@ -194,6 +284,7 @@ def train_pipeline(
     stage2_epochs: int | None = None,
     num_workers: int = 0,
     resume: bool = True,
+    init_from: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 supervised training followed by harm-gated Stage 2 replay fine-tuning."""
     seed_everything(cfg.training.seed)
@@ -205,6 +296,21 @@ def train_pipeline(
         drive_dir.mkdir(parents=True, exist_ok=True)
 
     model = build_model(cfg).to(dev)
+    warm_start_info: dict[str, Any] | None = None
+    init_ckpt_str = str(init_from) if init_from is not None else cfg.training.init_from_checkpoint
+    latest_ckpt = out / "latest.pt"
+    if not latest_ckpt.is_file() and drive_dir is not None and (drive_dir / "latest.pt").is_file():
+        _atomic_copy_file(drive_dir / "latest.pt", latest_ckpt)
+    if init_ckpt_str and not (resume and latest_ckpt.is_file()):
+        warm_start_info = load_warm_start_weights(model, init_ckpt_str, use_ema=True)
+        model = model.to(dev)
+        print(
+            f"[train] warm-started from {warm_start_info['checkpoint']} "
+            f"(copied={warm_start_info['copied_tensors']}, sliced={warm_start_info['sliced_tensors']}, "
+            f"fresh={warm_start_info['fresh_init_tensors']})",
+            flush=True,
+        )
+
     ema = ModelEMA(model, decay=cfg.training.ema_decay)
     n_params = count_parameters(model)
 
@@ -216,6 +322,13 @@ def train_pipeline(
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
+    pool_dirs: list[str | Path] = []
+    if stage2_dir is not None and Path(stage2_dir).is_dir() and any(Path(stage2_dir).glob("*.npz")):
+        pool_dirs.append(stage2_dir)
+    else:
+        pool_dirs.append(corpus_dir)
+    residual_pool = PublicStemResidualPool(pool_dirs)
+
     ds_train = VoxTuneShardDataset(
         corpus_dir=corpus_dir,
         window_frames=cfg.audio.window_frames,
@@ -224,6 +337,9 @@ def train_pipeline(
         guide_ref_aug_prob=cfg.training.guide_ref_aug_prob,
         is_train=True,
         seed=cfg.training.seed,
+        feature_dim=cfg.features.dim,
+        deoracle_ref_prob=cfg.training.deoracle_ref_prob,
+        residual_pool=residual_pool,
     )
     if len(ds_train) == 0:
         raise ValueError(f"No .npz shards found in {corpus_dir}")
@@ -247,6 +363,7 @@ def train_pipeline(
         transpose_range_st=0,
         is_train=False,
         seed=cfg.training.seed + 999,
+        feature_dim=cfg.features.dim,
     )
     dl_val = DataLoader(
         ds_val,
@@ -273,9 +390,6 @@ def train_pipeline(
     resume_stage = 1
     resume_epoch = 0
 
-    latest_ckpt = out / "latest.pt"
-    if not latest_ckpt.is_file() and drive_dir is not None and (drive_dir / "latest.pt").is_file():
-        _atomic_copy_file(drive_dir / "latest.pt", latest_ckpt)
     for aux_name in ("best.pt", "best_stage1.pt", "stage1_last.pt", "stage2_best.pt"):
         if not (out / aux_name).is_file() and drive_dir is not None and (drive_dir / aux_name).is_file():
             _atomic_copy_file(drive_dir / aux_name, out / aux_name)
@@ -305,11 +419,7 @@ def train_pipeline(
 
     # Stage 1: Supervised De-Sim training
     if s1_epochs > 0 and (resume_stage == 1 and resume_epoch < s1_epochs):
-        opt = torch.optim.AdamW(
-            model.parameters(),
-            lr=cfg.training.lr_stage1,
-            weight_decay=cfg.training.weight_decay,
-        )
+        opt = _build_stage1_optimizer(model, cfg)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, T_max=max(1, s1_epochs), eta_min=cfg.training.lr_stage1 * 0.06
         )
@@ -446,6 +556,8 @@ def train_pipeline(
             window_frames=cfg.audio.window_frames,
             identity_ratio=cfg.training.identity_ratio,
             seed=cfg.training.seed + 100,
+            feature_dim=cfg.features.dim,
+            residual_pool=residual_pool,
         )
         if len(ds_s2) > 0:
             if resume_state is not None and resume_stage == 2:
@@ -512,6 +624,16 @@ def train_pipeline(
                         raw_midi = batch["raw_midi"].to(dev, non_blocking=pin)
                         chroma = batch["bgm_chroma"].to(dev, non_blocking=pin)
                         is_id = batch["is_identity"].to(dev, non_blocking=pin)
+                        feats_corrupt = (
+                            batch["features_corrupt_ref"].to(dev, non_blocking=pin)
+                            if "features_corrupt_ref" in batch
+                            else None
+                        )
+                        feats_sustain = (
+                            batch["features_sustain_ref"].to(dev, non_blocking=pin)
+                            if "features_sustain_ref" in batch
+                            else None
+                        )
 
                         rb = _next_batch(replay_it, dl_train)
                         r_feats = rb["features"].to(dev, non_blocking=pin)
@@ -532,6 +654,8 @@ def train_pipeline(
                                 vm,
                                 is_id,
                                 teacher_model=teacher_s1,
+                                features_corrupt_ref=feats_corrupt,
+                                features_sustain_ref=feats_sustain,
                             )
                             if hasattr(model, "forward_with_logits"):
                                 rd, rb_logits, rc_p = model.forward_with_logits(r_feats, r_ctrls)
@@ -635,6 +759,7 @@ def train_pipeline(
     summary = {
         "n_params": n_params,
         "device": str(dev),
+        "warm_start": warm_start_info,
         "best_loss": float(min(best_s1_val_loss, best_s2_val_loss)),
         "best_s1_val_loss": float(best_s1_val_loss),
         "best_s2_val_loss": float(best_s2_val_loss),

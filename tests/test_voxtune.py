@@ -951,4 +951,223 @@ def test_studio_clean_canonicalization_and_vocadito_concert_alignment(tmp_path: 
     assert abs(err1_c) > 15.0 and abs(err2_c) > 15.0
 
 
+def test_v1_2_40dim_features_continuous_no_hard_gate() -> None:
+    """Verify v1.2 40-dim reference observables have zero 0.50 cutoff and match Rust contract."""
+    from voxtune.features import (
+        FEATURE_DIM_V12,
+        IDX_REF_CHROMA_AFFINITY,
+        IDX_REF_CONF,
+        IDX_REF_DELTA_NORM,
+        IDX_REF_LOG_RMS_NORM,
+        IDX_REF_SIB_PROB,
+        IDX_REF_VEL_ST,
+        extract_features_100hz,
+        midi_to_hz,
+    )
+
+    t = 40
+    singer_f0 = midi_to_hz(torch.full((t,), 60.0))
+    singer_conf = torch.full((t,), 0.90)
+    chroma = torch.zeros((t, 12), dtype=torch.float32)
+    chroma[:, 0] = 0.8
+    chroma[:, 4] = 0.4
+    chroma[:, 7] = 0.4
+
+    ref_midi = torch.full((t,), 60.5)
+    ref_midi[15] = 59.7
+    ref_midi[25] = 0.0
+    ref_f0 = midi_to_hz(ref_midi)
+    ref_conf = torch.full((t,), 0.28)  # below legacy 0.50 cutoff
+    ref_conf[25] = 0.0
+    ref_rms = torch.full((t,), -0.45)
+    ref_sib = torch.full((t,), 0.62)
+
+    f36 = extract_features_100hz(
+        singer_f0, singer_conf, chroma, ref_f0_hz=ref_f0, ref_conf=ref_conf, feature_dim=36
+    )
+    f40 = extract_features_100hz(
+        singer_f0,
+        singer_conf,
+        chroma,
+        ref_f0_hz=ref_f0,
+        ref_conf=ref_conf,
+        ref_log_rms_norm=ref_rms,
+        ref_sibilant_prob=ref_sib,
+        feature_dim=FEATURE_DIM_V12,
+    )
+    assert f40.shape == (t, 40)
+    assert torch.allclose(f36[:, :34], f40[:, :34], atol=1e-6)
+    # 36-dim gated out conf=0.28; 40-dim preserves continuous observables
+    assert float(f36[10, IDX_REF_CONF]) == 0.0
+    assert abs(float(f40[10, IDX_REF_CONF]) - 0.28) < 1e-6
+    assert abs(float(f40[10, IDX_REF_DELTA_NORM]) - (0.5 / 3.0)) < 1e-3
+    assert abs(float(f40[10, IDX_REF_LOG_RMS_NORM]) - (-0.45)) < 1e-6
+    assert abs(float(f40[10, IDX_REF_SIB_PROB]) - 0.62) < 1e-6
+    assert abs(float(f40[15, IDX_REF_VEL_ST]) - (-0.8)) < 1e-3
+    # L1-normalized chroma: pc0 = 0.5, pc1 = 0.0 -> at MIDI 60.5 linear interp = 0.25
+    assert abs(float(f40[10, IDX_REF_CHROMA_AFFINITY]) - 0.25) < 1e-5
+    assert torch.all(f40[25, 34:40] == 0.0)
+
+
+def test_v1_1_to_v1_2_warm_start_exact_step0_equivalence(tmp_path: Path) -> None:
+    """Verify v1.1 (36-dim) -> v1.2 (40-dim causal RefCrossAdapter) warm-start is exact at step 0."""
+    from voxtune.config import load_config
+    from voxtune.model import build_model
+    from voxtune.train import load_warm_start_weights
+
+    repo = Path(__file__).resolve().parents[1]
+    cfg11 = load_config(repo / "configs" / "voxtune_v1_1_a100.yaml")
+    cfg12 = load_config(repo / "configs" / "voxtune_v1_2_warm.yaml")
+
+    m11 = build_model(cfg11).eval()
+    ckpt_p = tmp_path / "v11_stage1_last.pt"
+    torch.save({"ema_state_dict": m11.state_dict()}, str(ckpt_p))
+
+    m12 = build_model(cfg12)
+    info = load_warm_start_weights(m12, ckpt_p, use_ema=True)
+    m12.eval()
+    assert "input_proj.weight" in info["sliced_tensors"]
+    assert info["copied_tensors"] > 50
+
+    gen = torch.Generator().manual_seed(11)
+    f40 = torch.randn(2, 96, 40, generator=gen)
+    f40[:, :, 2] = 1.0
+    f40[:, :, 9] = 0.1
+    f40[:, :, 34:40] = 0.0
+    f36 = f40[:, :, :36].clone()
+    # Even with wildly corrupted ref channels [34:40], zero-init RefCrossAdapter gives exact v1.1 base!
+    f40_corrupt = f40.clone()
+    f40_corrupt[:, :, 34] = 1.0
+    f40_corrupt[:, :, 35] = 0.95
+    f40_corrupt[:, :, 36] = -0.9
+    f40_corrupt[:, :, 37] = 0.85
+    f40_corrupt[:, :, 38] = -2.0
+    ctrls = torch.tensor([[1.0, 0.35, 0.5, 1.0], [0.8, 0.7, 0.4, 0.6]])
+
+    with torch.no_grad():
+        d11, b11, c11 = m11(f36, ctrls)
+        d12, b12, c12 = m12(f40, ctrls)
+        d12c, b12c, c12c, g_ref = m12.forward_with_aux(f40_corrupt, ctrls)
+
+    assert torch.allclose(d11, d12, atol=1e-4)
+    assert torch.allclose(b11, b12, atol=1e-5)
+    assert torch.allclose(c11, c12, atol=1e-4)
+    assert torch.allclose(d11, d12c, atol=1e-4)
+    assert torch.allclose(b11, torch.sigmoid(b12c), atol=1e-5)
+    assert g_ref.shape == (2, 96)
+
+
+def test_v1_2_stage2_ref_invariance_and_sustain_tv_losses(tmp_path: Path) -> None:
+    """Verify v1.2 unsupervised L_ref_inv and L_sustain losses flow gradients into RefCrossAdapter."""
+    from voxtune.config import ModelConfig, Stage2LossConfig
+    from voxtune.dataset import PublicStemResidualPool, Stage2UnpairedRealDataset, generate_synthetic_shard
+    from voxtune.losses import Stage2UnpairedLoss
+    from voxtune.model import build_model
+
+    s2_dir = tmp_path / "stage2"
+    s2_dir.mkdir()
+    for i in range(4):
+        generate_synthetic_shard(s2_dir / f"s2_{i:02d}.npz", n_frames=160, seed=100 + i)
+
+    pool = PublicStemResidualPool(s2_dir)
+    ds = Stage2UnpairedRealDataset(s2_dir, window_frames=128, feature_dim=40, residual_pool=pool, seed=7)
+    sample = ds[0]
+    assert sample["features"].shape == (128, 40)
+    assert sample["features_corrupt_ref"].shape == (128, 40)
+    assert sample["features_sustain_ref"].shape == (128, 40)
+
+    mcfg = ModelConfig(
+        d_model=32,
+        n_convnext_blocks=2,
+        convnext_dilations=[1, 2],
+        n_attn_blocks=1,
+        n_heads=2,
+        head_dim=16,
+        factorized_head=True,
+        causal_ref_adapter=True,
+        ref_adapter_dim=16,
+    )
+    model = build_model(mcfg)
+    # Perturb ref_delta_head slightly so ref_inv loss is non-zero and tests gradient flow
+    with torch.no_grad():
+        model.ref_adapter.ref_delta_head.weight.fill_(0.05)
+
+    loss_fn = Stage2UnpairedLoss(
+        Stage2LossConfig(ref_invariance_weight=0.85, sustain_tv_weight=0.65, sustain_vel_tau_st=0.08)
+    )
+    feats = sample["features"].unsqueeze(0)
+    f_cor = sample["features_corrupt_ref"].unsqueeze(0)
+    f_sus = sample["features_sustain_ref"].unsqueeze(0)
+    ctrls = sample["controls"].unsqueeze(0)
+    raw_m = sample["raw_midi"].unsqueeze(0)
+    chroma = sample["bgm_chroma"].unsqueeze(0)
+    vm = sample["voiced_mask"].unsqueeze(0)
+    is_id = sample["is_identity"].unsqueeze(0)
+
+    loss, metrics = loss_fn(
+        model,
+        feats,
+        ctrls,
+        raw_m,
+        chroma,
+        vm,
+        is_id,
+        features_corrupt_ref=f_cor,
+        features_sustain_ref=f_sus,
+    )
+    assert torch.isfinite(loss)
+    assert "ref_inv" in metrics and "sustain_tv" in metrics
+    loss.backward()
+    adapter_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.ref_adapter.parameters()
+        if p.grad is not None
+    )
+    assert adapter_grad > 0.0, "Expected non-zero gradients in RefCrossAdapter"
+
+
+def test_v1_2_onnx_export_parity_40dim(tmp_path: Path) -> None:
+    """Verify static ONNX opset-17 export and numerical parity for 40-dim causal VoxTune v1.2."""
+    from voxtune.config import load_config
+    from voxtune.export import export_onnx
+
+    repo = Path(__file__).resolve().parents[1]
+    cfg = load_config(repo / "configs" / "voxtune_v1_2_warm.yaml")
+    cfg.model.d_model = 32
+    cfg.model.n_convnext_blocks = 2
+    cfg.model.convnext_dilations = [1, 2]
+    cfg.model.n_attn_blocks = 1
+    cfg.model.n_heads = 2
+    cfg.model.head_dim = 16
+    cfg.model.ref_adapter_dim = 16
+    cfg.export.static_window_frames = 128
+
+    res = export_onnx(cfg, out_dir=tmp_path / "exp_v12")
+    assert Path(res["model_onnx_path"]).is_file()
+    assert res["max_abs_diff"] < 1e-3
+    runtime_cfg = json.loads(Path(res["config_path"]).read_text(encoding="utf-8"))
+    assert runtime_cfg["features"]["dim"] == 40
+    assert runtime_cfg["model"]["causalRefAdapter"] is True
+
+
+def test_warm_vs_cold_orchestrator_dry_run() -> None:
+    """Verify Warm-Start vs Cold-Start orchestrator dry-run preflight succeeds without training."""
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, str(repo / "scripts" / "run_v1_2_warm_vs_cold.py"), "--dry-run"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["dry_run"] is True
+    assert payload["warm_start_step0_max_diff"] < 1e-4
+    assert payload["n_params_v1_2"] > payload["n_params_v1_1"]
+
+
+
 

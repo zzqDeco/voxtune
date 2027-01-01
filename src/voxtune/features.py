@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 FEATURE_DIM = 36
+FEATURE_DIM_V12 = 40
 CONTROLS_DIM = 4
 DEFAULT_CHROMA_OFFSETS: tuple[int, ...] = (-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6)
 
@@ -29,6 +30,10 @@ IDX_REL_CHROMA_START = 22
 IDX_REL_CHROMA_END = 34
 IDX_REF_DELTA_NORM = 34
 IDX_REF_CONF = 35
+IDX_REF_LOG_RMS_NORM = 36
+IDX_REF_SIB_PROB = 37
+IDX_REF_VEL_ST = 38
+IDX_REF_CHROMA_AFFINITY = 39
 
 
 def hz_to_midi(f0_hz: torch.Tensor) -> torch.Tensor:
@@ -200,8 +205,11 @@ def extract_features_100hz(
     acc_clamp_st: float = 2.0,
     ref_delta_scale_st: float = 3.0,
     ref_dropout: bool = False,
+    ref_log_rms_norm: torch.Tensor | None = None,
+    ref_sibilant_prob: torch.Tensor | None = None,
+    feature_dim: int = FEATURE_DIM,
 ) -> torch.Tensor:
-    """Build canonical 36-dim float32 feature tensor [T, 36] at 100 Hz.
+    """Build canonical 36-dim (v1.1) or 40-dim (v1.2) float32 feature tensor [T, D] at 100 Hz.
 
     Channel layout:
       [0]      norm_midi = (raw_midi - 60.0) / 12.0 if voiced else 0.0
@@ -217,7 +225,13 @@ def extract_features_100hz(
       [22..33] pitch-relative transposition-equivariant chroma affinity
       [34]     ref_delta_norm = clamp((octave_folded_ref - raw_midi) / 3.0, -1, 1)
       [35]     ref_conf clamped [0.0, 1.0]
+    Additional v1.2 gate-free continuous channels when `feature_dim == 40` (no 0.50 cutoff):
+      [36]     ref_log_rms_norm clamped [-1.0, 1.0]
+      [37]     ref_sibilant_prob clamped [0.0, 1.0]
+      [38]     ref_vel_st = contiguous diff1 of ref_midi clamped [-2.0, 2.0]
+      [39]     ref_chroma_affinity against L1-normalized bgm_chroma_12d in [0.0, 1.0]
     """
+    eff_dim = FEATURE_DIM_V12 if int(feature_dim) == FEATURE_DIM_V12 else FEATURE_DIM
     f0 = torch.nan_to_num(f0_hz.to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
     conf = torch.nan_to_num(fcpe_conf.to(torch.float32), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
     t = f0.shape[0]
@@ -233,7 +247,7 @@ def extract_features_100hz(
         else:
             singer_p75_midi = 60.0
 
-    feats = torch.zeros((t, FEATURE_DIM), dtype=torch.float32, device=device)
+    feats = torch.zeros((t, eff_dim), dtype=torch.float32, device=device)
 
     # [0] norm_midi
     feats[:, IDX_NORM_MIDI] = torch.where(voiced, (raw_midi - 60.0) / 12.0, torch.zeros_like(raw_midi))
@@ -298,15 +312,59 @@ def extract_features_100hz(
         voiced_mask=voiced_f,
     )
 
-    # [34..35] reference pitch delta and confidence
+    # [34..35] (v1.1) or [34..40] (v1.2 gate-free continuous reference observables)
     if not ref_dropout and ref_f0_hz is not None and ref_conf is not None:
         rf0 = torch.nan_to_num(_align_1d(ref_f0_hz.to(torch.float32).to(device), t), nan=0.0)
         rc = torch.nan_to_num(_align_1d(ref_conf.to(torch.float32).to(device), t), nan=0.0).clamp(0.0, 1.0)
         ref_midi = hz_to_midi(rf0)
-        both_voiced = voiced & (rf0 > 0.0) & (rc >= ref_conf_threshold)
-        folded = octave_fold_ref(ref_midi, raw_midi)
-        ref_delta = ((folded - raw_midi) / float(ref_delta_scale_st)).clamp(-1.0, 1.0)
-        feats[:, IDX_REF_DELTA_NORM] = torch.where(both_voiced, ref_delta, torch.zeros_like(ref_delta))
-        feats[:, IDX_REF_CONF] = torch.where(rc >= ref_conf_threshold, rc, torch.zeros_like(rc))
+        if eff_dim == FEATURE_DIM_V12:
+            ref_has = (rf0 > 0.0) & (ref_midi > 0.0)
+            both_voiced = voiced & ref_has
+            folded = octave_fold_ref(ref_midi, raw_midi)
+            ref_delta = ((folded - raw_midi) / float(ref_delta_scale_st)).clamp(-1.0, 1.0)
+            feats[:, IDX_REF_DELTA_NORM] = torch.where(both_voiced, ref_delta, torch.zeros_like(ref_delta))
+            feats[:, IDX_REF_CONF] = torch.where(ref_has, rc, torch.zeros_like(rc))
+
+            if ref_log_rms_norm is not None:
+                r_rms = torch.nan_to_num(
+                    _align_1d(ref_log_rms_norm.to(torch.float32).to(device), t), nan=0.0
+                ).clamp(-1.0, 1.0)
+                feats[:, IDX_REF_LOG_RMS_NORM] = torch.where(ref_has, r_rms, torch.zeros_like(r_rms))
+            if ref_sibilant_prob is not None:
+                r_sib = torch.nan_to_num(
+                    _align_1d(ref_sibilant_prob.to(torch.float32).to(device), t), nan=0.0
+                ).clamp(0.0, 1.0)
+                feats[:, IDX_REF_SIB_PROB] = torch.where(ref_has, r_sib, torch.zeros_like(r_sib))
+
+            r_vel = torch.zeros_like(ref_midi)
+            if t >= 2:
+                r_contig = ref_has[1:] & ref_has[:-1]
+                r_vel[1:] = torch.where(
+                    r_contig,
+                    (ref_midi[1:] - ref_midi[:-1]).clamp(-vel_clamp_st, vel_clamp_st),
+                    torch.zeros(t - 1, dtype=torch.float32, device=device),
+                )
+            feats[:, IDX_REF_VEL_ST] = r_vel
+
+            chroma_pos = feats[:, IDX_CHROMA_START:IDX_CHROMA_END].to(torch.float64).clamp_min(0.0)
+            c_sum = chroma_pos.sum(dim=-1, keepdim=True)
+            has_chroma = c_sum.squeeze(-1) > 1e-6
+            chroma_l1 = chroma_pos / c_sum.clamp_min(1e-6)
+            q = torch.remainder(ref_midi.to(torch.float64), 12.0)
+            i0 = torch.floor(q).long() % 12
+            i1 = (i0 + 1) % 12
+            frac = q - torch.floor(q)
+            c0 = torch.gather(chroma_l1, dim=-1, index=i0.unsqueeze(-1)).squeeze(-1)
+            c1 = torch.gather(chroma_l1, dim=-1, index=i1.unsqueeze(-1)).squeeze(-1)
+            aff = ((1.0 - frac) * c0 + frac * c1).clamp(0.0, 1.0).to(torch.float32)
+            feats[:, IDX_REF_CHROMA_AFFINITY] = torch.where(
+                ref_has & has_chroma, aff, torch.zeros_like(aff)
+            )
+        else:
+            both_voiced = voiced & (rf0 > 0.0) & (rc >= ref_conf_threshold)
+            folded = octave_fold_ref(ref_midi, raw_midi)
+            ref_delta = ((folded - raw_midi) / float(ref_delta_scale_st)).clamp(-1.0, 1.0)
+            feats[:, IDX_REF_DELTA_NORM] = torch.where(both_voiced, ref_delta, torch.zeros_like(ref_delta))
+            feats[:, IDX_REF_CONF] = torch.where(rc >= ref_conf_threshold, rc, torch.zeros_like(rc))
 
     return torch.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)

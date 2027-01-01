@@ -26,11 +26,16 @@ def _cmd_train(args: argparse.Namespace) -> None:
     summary = train_pipeline(
         cfg=cfg,
         corpus_dir=args.corpus,
-        out_dir=args.out,
+        val_dir=args.val_corpus,
         stage2_dir=args.stage2_corpus,
+        studio_clean_dir=args.studio_clean_eval,
+        drive_ckpt_dir=args.drive_ckpt_dir,
+        out_dir=args.out,
         device=args.device,
         stage1_epochs=args.stage1_epochs,
         stage2_epochs=args.stage2_epochs,
+        num_workers=args.num_workers,
+        init_from=args.init_from,
     )
     print(json.dumps({"out_dir": args.out, "n_params": summary["n_params"], "best_loss": summary["best_loss"]}))
 
@@ -69,11 +74,16 @@ def main(argv: list[str] | None = None) -> None:
     p_train = sub.add_parser("train", help="Run 2-stage VoxTune training")
     p_train.add_argument("--config", required=True)
     p_train.add_argument("--corpus", required=True)
+    p_train.add_argument("--val-corpus", default=None)
     p_train.add_argument("--stage2-corpus", default=None)
+    p_train.add_argument("--studio-clean-eval", default=None)
+    p_train.add_argument("--drive-ckpt-dir", default=None)
     p_train.add_argument("--out", required=True)
     p_train.add_argument("--device", default=None)
     p_train.add_argument("--stage1-epochs", type=int, default=None)
     p_train.add_argument("--stage2-epochs", type=int, default=None)
+    p_train.add_argument("--num-workers", type=int, default=0)
+    p_train.add_argument("--init-from", default=None)
     p_train.set_defaults(func=_cmd_train)
 
     p_eval = sub.add_parser("eval", help="Run Zero-Sim benchmark")

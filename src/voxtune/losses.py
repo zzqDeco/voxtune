@@ -289,8 +289,10 @@ class Stage2UnpairedLoss(nn.Module):
         is_identity: torch.Tensor | None = None,
         *,
         teacher_model: nn.Module | None = None,
+        features_corrupt_ref: torch.Tensor | None = None,
+        features_sustain_ref: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        delta1, bnd1, _ = model(features, controls)
+        delta1, bnd1, ctr1 = model(features, controls)
         with torch.amp.autocast(features.device.type, enabled=False):
             feats2 = apply_delta_to_features(features.float(), delta1.float())
         delta2, _, _ = model(feats2.to(features.dtype), controls)
@@ -299,9 +301,18 @@ class Stage2UnpairedLoss(nn.Module):
             with torch.no_grad():
                 _, bnd_ref, _ = teacher_model(features, controls)
 
+        corrupt_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if float(self.cfg.ref_invariance_weight) > 0.0 and features_corrupt_ref is not None:
+            corrupt_out = model(features_corrupt_ref, controls)
+
+        sustain_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if float(self.cfg.sustain_tv_weight) > 0.0 and features_sustain_ref is not None:
+            sustain_out = model(features_sustain_ref, controls)
+
         with torch.amp.autocast(features.device.type, enabled=False):
             d1 = delta1.float()
             b1 = bnd1.float()
+            c1 = ctr1.float()
             d2 = delta2.float()
             rm = raw_midi.float()
             ch = bgm_chroma.float()
@@ -348,6 +359,36 @@ class Stage2UnpairedLoss(nn.Module):
                 l_smooth = d1.new_tensor(0.0)
             l_excursion = (F.relu(d1.abs() - 135.0) * vm).sum() / vm.sum().clamp_min(1.0)
 
+            # 7. Unsupervised Counterfactual Reference Invariance (L_ref_inv):
+            # corrupt/asynchronous/harmony/bleed real stem residuals must collapse back to noref anchor.
+            if corrupt_out is not None:
+                d_cor = corrupt_out[0].float()
+                c_cor = corrupt_out[2].float()
+                l_ref_inv = _masked_huber(d_cor, d1.detach(), vm, delta=8.0) + 0.5 * _masked_huber(
+                    c_cor, c1.detach(), vm, delta=8.0
+                )
+            else:
+                l_ref_inv = d1.new_tensor(0.0)
+
+            # 8. Unsupervised Sustained-Plateau Target Note-Center TV Invariance (L_sustain):
+            # steady sustained singer notes must maintain flat target note centers across ref sighs/dropouts.
+            if float(self.cfg.sustain_tv_weight) > 0.0 and d1.shape[1] >= 2:
+                c_sus = sustain_out[2].float() if sustain_out is not None else c1
+                b_sus = sustain_out[1].float() if sustain_out is not None else b1
+                c_target = rm + c_sus / 100.0
+                tau_v = max(float(self.cfg.sustain_vel_tau_st), 1e-3)
+                vel_abs = (rm[:, 1:] - rm[:, :-1]).abs()
+                w_steady = (
+                    vm[:, 1:]
+                    * vm[:, :-1]
+                    * (1.0 - b_sus[:, 1:].detach()).clamp(0.0, 1.0)
+                    * torch.exp(-vel_abs / tau_v)
+                )
+                center_step_cents = (c_target[:, 1:] - c_target[:, :-1]).abs() * 100.0
+                l_sustain = (center_step_cents * w_steady).sum() / w_steady.sum().clamp_min(1.0)
+            else:
+                l_sustain = d1.new_tensor(0.0)
+
             total = (
                 self.cfg.chroma_weight * l_chroma
                 + self.cfg.micro_expr_weight * l_micro
@@ -356,6 +397,8 @@ class Stage2UnpairedLoss(nn.Module):
                 + self.cfg.boundary_reg_weight * l_bnd_reg
                 + 0.15 * l_smooth
                 + 0.25 * l_excursion
+                + float(self.cfg.ref_invariance_weight) * l_ref_inv
+                + float(self.cfg.sustain_tv_weight) * l_sustain
             )
         metrics = {
             "total": float(total.detach().item()),
@@ -366,5 +409,7 @@ class Stage2UnpairedLoss(nn.Module):
             "boundary_reg": float(l_bnd_reg.detach().item()),
             "smooth": float(l_smooth.detach().item()),
             "excursion": float(l_excursion.detach().item()),
+            "ref_inv": float(l_ref_inv.detach().item()),
+            "sustain_tv": float(l_sustain.detach().item()),
         }
         return total, metrics

@@ -29,7 +29,10 @@ def load_model_from_checkpoint(
 ) -> torch.nn.Module:
     model = build_model(cfg)
     if checkpoint_path is not None:
-        ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+        try:
+            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+        except Exception:
+            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
         key = "ema_state_dict" if (use_ema and "ema_state_dict" in ckpt) else "model_state_dict"
         state = ckpt[key] if isinstance(ckpt, dict) and key in ckpt else ckpt
         model.load_state_dict(state)
@@ -61,9 +64,16 @@ def export_onnx(
 
     gen = torch.Generator().manual_seed(0)
     feats = torch.randn(1, t_win, cfg.features.dim, generator=gen, dtype=torch.float32)
-    # Set realistic mask/probability channels [2]=voiced_mask, [9]=sibilant_prob
+    # Set realistic mask/probability channels [2]=voiced_mask, [9]=sibilant_prob, and [34..40] for v1.2
     feats[:, :, 2] = (torch.rand(1, t_win, generator=gen) > 0.2).to(torch.float32)
     feats[:, :, 9] = torch.rand(1, t_win, generator=gen) * 0.4
+    if cfg.features.dim >= 40:
+        feats[:, :, 34] = (torch.rand(1, t_win, generator=gen) * 2.0 - 1.0) * 0.4
+        feats[:, :, 35] = torch.rand(1, t_win, generator=gen) * 0.9
+        feats[:, :, 36] = torch.rand(1, t_win, generator=gen) * 2.0 - 1.0
+        feats[:, :, 37] = torch.rand(1, t_win, generator=gen) * 0.5
+        feats[:, :, 38] = (torch.rand(1, t_win, generator=gen) * 2.0 - 1.0) * 0.5
+        feats[:, :, 39] = torch.rand(1, t_win, generator=gen)
     ctrls = torch.tensor([[0.85, 0.7, 0.5, 0.65]], dtype=torch.float32)
 
     with torch.no_grad():

@@ -79,6 +79,13 @@ def verify_fp16_parity(
     feats = torch.randn(1, window_frames, feat_dim, generator=gen, dtype=torch.float32)
     feats[:, :, 2] = (torch.rand(1, window_frames, generator=gen) > 0.2).to(torch.float32)
     feats[:, :, 9] = torch.rand(1, window_frames, generator=gen) * 0.4
+    if feat_dim >= 40:
+        feats[:, :, 34] = (torch.rand(1, window_frames, generator=gen) * 2.0 - 1.0) * 0.4
+        feats[:, :, 35] = torch.rand(1, window_frames, generator=gen) * 0.9
+        feats[:, :, 36] = torch.rand(1, window_frames, generator=gen) * 2.0 - 1.0
+        feats[:, :, 37] = torch.rand(1, window_frames, generator=gen) * 0.5
+        feats[:, :, 38] = (torch.rand(1, window_frames, generator=gen) * 2.0 - 1.0) * 0.5
+        feats[:, :, 39] = torch.rand(1, window_frames, generator=gen)
     ctrls = torch.tensor([[1.0, 0.35, 0.5, 1.0]], dtype=torch.float32)[:, :controls_dim]
 
     with torch.no_grad():
