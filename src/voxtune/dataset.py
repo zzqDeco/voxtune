@@ -21,6 +21,7 @@ from voxtune.chroma import (
 from voxtune.features import (
     CONTROLS_DIM,
     FEATURE_DIM,
+    FEATURE_DIM_V12,
     IDX_VOICED_MASK,
     compute_rms_and_sibilance,
     extract_features_100hz,
@@ -184,13 +185,201 @@ def _crop_or_pad_2d(arr: np.ndarray, start: int, length: int) -> np.ndarray:
     return np.pad(chunk, ((0, pad), (0, 0)), mode="constant", constant_values=0.0)
 
 
+class PublicStemResidualPool:
+    """In-memory index of 100% public stem-separated vocal residual shards (`stage2` / fallback).
+
+    Provides real-world cross-track residual F0, confidence, log-RMS, and sibilance/bleed
+    trajectories for self-supervised & unsupervised reference-invariance training without
+    touching any local user recordings.
+    """
+
+    def __init__(self, shards_dirs: list[str | Path] | str | Path) -> None:
+        if isinstance(shards_dirs, (str, Path)):
+            dirs = [Path(shards_dirs)]
+        else:
+            dirs = [Path(d) for d in shards_dirs if d is not None]
+        files: list[Path] = []
+        for d in dirs:
+            if d.is_dir():
+                files.extend(sorted(d.glob("*.npz")))
+        self.files = files
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def sample_crop(
+        self, length: int, rng: random.Random
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        if not self.files:
+            return None
+        path = self.files[rng.randrange(len(self.files))]
+        try:
+            data = np.load(path, allow_pickle=False)
+            rf0 = data["raw_f0_hz"].astype(np.float32)
+            rconf = data["fcpe_conf"].astype(np.float32)
+            rrms = data["log_rms_norm"].astype(np.float32)
+            rsib = data["sibilant_prob"].astype(np.float32)
+        except Exception:
+            return None
+        total = rf0.shape[0]
+        start = rng.randint(0, total - length) if total > length else 0
+        return (
+            _crop_or_pad_1d(rf0, start, length),
+            _crop_or_pad_1d(rconf, start, length),
+            _crop_or_pad_1d(rrms, start, length),
+            _crop_or_pad_1d(rsib, start, length),
+        )
+
+
+def _inject_early_release_sighs(
+    ref_midi: np.ndarray,
+    ref_conf: np.ndarray,
+    ref_rms: np.ndarray,
+    ref_sib: np.ndarray,
+    rng: random.Random,
+    *,
+    prob_per_span: float = 0.70,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Simulate realistic original-singer early phrase release + downward glottal sigh + dropout."""
+    m = ref_midi.copy()
+    c = ref_conf.copy()
+    r = ref_rms.copy()
+    s = ref_sib.copy()
+    n = m.shape[0]
+    voiced = (m > 0.0) & (c > 0.05)
+    i = 0
+    while i < n:
+        if not voiced[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and voiced[j]:
+            j += 1
+        span_len = j - i
+        if span_len >= 28 and rng.random() < prob_per_span:
+            early_cut = rng.randint(12, min(42, span_len // 2))
+            sigh_len = rng.randint(8, min(18, max(8, span_len - early_cut)))
+            cut_start = max(i + 6, j - early_cut)
+            sigh_start = max(i + 4, cut_start - sigh_len)
+            drop_st = rng.uniform(1.2, 4.5)
+            # Smooth accelerating downward sigh with falling energy and rising breath/sibilance
+            ramp = np.linspace(0.0, 1.0, max(1, cut_start - sigh_start), dtype=np.float32) ** 1.4
+            m[sigh_start:cut_start] = np.maximum(24.0, m[sigh_start:cut_start] - drop_st * ramp)
+            r[sigh_start:cut_start] = np.clip(r[sigh_start:cut_start] - rng.uniform(0.55, 1.05) * ramp, -1.0, 1.0)
+            s[sigh_start:cut_start] = np.clip(s[sigh_start:cut_start] + rng.uniform(0.15, 0.45) * ramp, 0.0, 1.0)
+            c[sigh_start:cut_start] = np.clip(c[sigh_start:cut_start] * (1.0 - 0.55 * ramp), 0.05, 1.0)
+            # Hard cutoff after original singer finishes, optionally followed by a low-energy reverb ghost
+            m[cut_start:j] = 0.0
+            c[cut_start:j] = 0.0
+            r[cut_start:j] = -1.0
+            if j - cut_start >= 10 and rng.random() < 0.5:
+                g0 = cut_start + rng.randint(2, min(6, j - cut_start - 3))
+                g1 = min(j, g0 + rng.randint(4, 10))
+                m[g0:g1] = ref_midi[max(i, sigh_start - 1)] + rng.choice([0.0, 12.0, -5.0])
+                c[g0:g1] = rng.uniform(0.35, 0.90)
+                r[g0:g1] = rng.uniform(-0.95, -0.55)
+                s[g0:g1] = rng.uniform(0.35, 0.85)
+        i = j
+    return m, c, r, s
+
+
+def _shift_1d_np(arr: np.ndarray, shift_frames: int, fill: float = 0.0) -> np.ndarray:
+    out = np.full_like(arr, fill)
+    if shift_frames == 0:
+        return arr.copy()
+    if shift_frames > 0:
+        if shift_frames < arr.shape[0]:
+            out[shift_frames:] = arr[:-shift_frames]
+    else:
+        s = -shift_frames
+        if s < arr.shape[0]:
+            out[:-s] = arr[s:]
+    return out
+
+
+def _build_deoracle_ref_40d(
+    tgt_midi_canon: np.ndarray,
+    log_rms: np.ndarray,
+    sib: np.ndarray,
+    existing_ref_f0: np.ndarray | None,
+    existing_ref_conf: np.ndarray | None,
+    residual_pool: PublicStemResidualPool | None,
+    rng: random.Random,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Generate realistic self-supervised reference regimes replacing v1.1's +/-3c oracle cheat."""
+    n = tgt_midi_canon.shape[0]
+    mode_r = rng.random()
+    # 15% pure dropout
+    if mode_r < 0.15:
+        return None, None, None, None
+
+    # 20% cross-track real stem-separation residual bleed from public stage2 pool
+    if mode_r < 0.35 and residual_pool is not None and len(residual_pool) > 0:
+        crop = residual_pool.sample_crop(n, rng)
+        if crop is not None:
+            rf0, rconf, rrms, rsib = crop
+            # Optionally lower energy & add bleed boost to mimic stem-separation ghosts
+            if rng.random() < 0.55:
+                rrms = np.clip(rrms - rng.uniform(0.35, 0.85), -1.0, 1.0)
+                rsib = np.clip(rsib + rng.uniform(0.15, 0.45), 0.0, 1.0)
+            return rf0, rconf, rrms, rsib
+
+    # Construct base reference contour from real paired second take (if present) or clean melody
+    if existing_ref_f0 is not None and existing_ref_conf is not None and np.any(existing_ref_f0 > 0.0):
+        base_m = hz_to_midi(torch.from_numpy(existing_ref_f0)).numpy().astype(np.float32)
+        base_c = existing_ref_conf.astype(np.float32).copy()
+    else:
+        base_m = tgt_midi_canon.astype(np.float32).copy()
+        base_c = np.where(base_m > 0.0, rng.uniform(0.72, 0.94), 0.0).astype(np.float32)
+
+    base_rms = np.clip(log_rms + rng.uniform(-0.15, 0.15), -1.0, 1.0).astype(np.float32)
+    base_sib = np.clip(sib + rng.uniform(-0.05, 0.12), 0.0, 1.0).astype(np.float32)
+
+    # 25% early phrase-end release + downward sigh + dropout (188.10s regime)
+    if mode_r < 0.60:
+        shift = rng.randint(-12, 12)
+        m = _shift_1d_np(base_m, shift, 0.0)
+        c = _shift_1d_np(base_c, shift, 0.0)
+        r = _shift_1d_np(base_rms, shift, -1.0)
+        s = _shift_1d_np(base_sib, shift, 0.0)
+        m, c, r, s = _inject_early_release_sighs(m, c, r, s, rng, prob_per_span=0.85)
+        rf0 = midi_to_hz(torch.from_numpy(m)).numpy().astype(np.float32)
+        return rf0, c, r, s
+
+    # 20% backing harmony / counter-melody interval shift (+3, +4, +5, +7, -3, -5 st)
+    if mode_r < 0.80:
+        harm_st = float(rng.choice([-5, -3, 3, 4, 5, 7]))
+        m = np.where(base_m > 0.0, base_m + harm_st, 0.0).astype(np.float32)
+        shift = rng.randint(-18, 18)
+        m = _shift_1d_np(m, shift, 0.0)
+        c = _shift_1d_np(base_c, shift, 0.0)
+        r = np.clip(_shift_1d_np(base_rms, shift, -1.0) - rng.uniform(0.05, 0.35), -1.0, 1.0)
+        s = _shift_1d_np(base_sib, shift, 0.0)
+        rf0 = midi_to_hz(torch.from_numpy(m)).numpy().astype(np.float32)
+        return rf0, c, r, s
+
+    # Remaining 20%: realistic aligned unison guide (micro-timing jitter + subtle vibrato drift)
+    shift = rng.randint(-6, 6)
+    t_arr = np.arange(n, dtype=np.float32) / 100.0
+    vib = rng.uniform(0.04, 0.14) * np.sin(2.0 * np.pi * rng.uniform(4.8, 6.5) * t_arr + rng.uniform(0.0, 6.28))
+    bias = rng.uniform(-0.08, 0.08)
+    m = _shift_1d_np(base_m, shift, 0.0)
+    m = np.where(m > 0.0, m + bias + vib, 0.0).astype(np.float32)
+    c = _shift_1d_np(base_c, shift, 0.0)
+    r = _shift_1d_np(base_rms, shift, -1.0)
+    s = _shift_1d_np(base_sib, shift, 0.0)
+    rf0 = midi_to_hz(torch.from_numpy(m)).numpy().astype(np.float32)
+    return rf0, c, r, s
+
+
 class VoxTuneShardDataset(Dataset):
     """Stage 1 supervised dataset loaded from compact `.npz` De-Sim shards.
 
     Includes:
     - Transposition augmentation (simultaneous F0 + chroma circle shift)
     - `identity_ratio` (default 25%) zero-detune identity samples (`delta_target == 0`)
-    - 50% reference-stream dropout during training
+    - Reference-stream dropout and (for v1.2 `feature_dim == 40`) de-oracle self-supervised
+      reference regimes drawn exclusively from public corpus shards
     - Control vector sampling matching expressive intent
     """
 
@@ -205,6 +394,9 @@ class VoxTuneShardDataset(Dataset):
         is_train: bool = True,
         seed: int = 42,
         residual_bank: RealResidualBank | None = None,
+        feature_dim: int = FEATURE_DIM,
+        deoracle_ref_prob: float = 0.0,
+        residual_pool: PublicStemResidualPool | None = None,
     ) -> None:
         self.corpus_dir = Path(corpus_dir)
         self.window_frames = int(window_frames)
@@ -215,6 +407,9 @@ class VoxTuneShardDataset(Dataset):
         self.is_train = is_train
         self.rng = random.Random(seed)
         self.residual_bank = residual_bank
+        self.feature_dim = int(feature_dim)
+        self.deoracle_ref_prob = float(deoracle_ref_prob)
+        self.residual_pool = residual_pool
         self.files = sorted(self.corpus_dir.glob("*.npz"))
 
     def __len__(self) -> int:
@@ -262,8 +457,26 @@ class VoxTuneShardDataset(Dataset):
         if is_identity:
             raw_f0 = target_f0.copy()
 
-        # Optional aligned guide-vocal reference F0 augmentation (improves ref_f0 tracking)
+        ref_log_rms: np.ndarray | None = None
+        ref_sib: np.ndarray | None = None
+
+        # v1.2 de-oracle self-supervised reference regimes (replaces v1.1's +/-3c oracle cheat)
         if (
+            self.is_train
+            and self.feature_dim == FEATURE_DIM_V12
+            and self.deoracle_ref_prob > 0.0
+            and self.rng.random() < self.deoracle_ref_prob
+        ):
+            ref_f0, ref_conf, ref_log_rms, ref_sib = _build_deoracle_ref_40d(
+                tgt_midi_canon=tgt_midi_canon,
+                log_rms=log_rms,
+                sib=sib,
+                existing_ref_f0=ref_f0,
+                existing_ref_conf=ref_conf,
+                residual_pool=self.residual_pool,
+                rng=self.rng,
+            )
+        elif (
             self.is_train
             and ref_f0 is None
             and not is_identity
@@ -274,6 +487,12 @@ class VoxTuneShardDataset(Dataset):
             g_midi = np.where(tgt_midi_canon > 0.0, tgt_midi_canon + jitter_st, 0.0).astype(np.float32)
             ref_f0 = midi_to_hz(torch.from_numpy(g_midi)).numpy().astype(np.float32)
             ref_conf = np.where(ref_f0 > 0.0, 0.88, 0.0).astype(np.float32)
+            if self.feature_dim == FEATURE_DIM_V12:
+                ref_log_rms = log_rms.copy()
+                ref_sib = sib.copy()
+        elif ref_f0 is not None and self.feature_dim == FEATURE_DIM_V12:
+            ref_log_rms = log_rms.copy()
+            ref_sib = sib.copy()
 
         # Transposition augmentation keeping pitch + chroma strictly equivariant.
         shift_st = 0
@@ -308,7 +527,9 @@ class VoxTuneShardDataset(Dataset):
                 pitch_speed = self.rng.uniform(0.1, 1.0)
                 high_support = self.rng.uniform(0.0, 1.0)
                 vib_preserve = self.rng.uniform(0.0, 1.0)
-            ref_drop = self.rng.random() < self.ref_dropout_prob
+            # In v1.2 deoracle mode, dropout is already balanced inside `_build_deoracle_ref_40d`
+            eff_drop_prob = 0.15 if (self.feature_dim == FEATURE_DIM_V12 and self.deoracle_ref_prob > 0.0) else self.ref_dropout_prob
+            ref_drop = self.rng.random() < eff_drop_prob
         else:
             pitch_amount, pitch_speed, high_support, vib_preserve = 1.0, 0.35, 0.5, 1.0
             ref_drop = False
@@ -327,6 +548,9 @@ class VoxTuneShardDataset(Dataset):
             ref_conf=None if ref_conf is None else torch.from_numpy(ref_conf),
             singer_p75_midi=p75,
             ref_dropout=ref_drop,
+            ref_log_rms_norm=None if ref_log_rms is None else torch.from_numpy(ref_log_rms),
+            ref_sibilant_prob=None if ref_sib is None else torch.from_numpy(ref_sib),
+            feature_dim=self.feature_dim,
         )
 
         raw_midi_t = hz_to_midi(torch.from_numpy(raw_f0))
@@ -366,7 +590,13 @@ class VoxTuneShardDataset(Dataset):
 
 
 class Stage2UnpairedRealDataset(Dataset):
-    """Stage 2 dataset of unpaired real vocal + accompaniment 100 Hz shards."""
+    """Stage 2 dataset of unpaired real vocal + accompaniment 100 Hz shards.
+
+    When `feature_dim == 40`, emits paired unsupervised views (`features` without ref,
+    `features_corrupt_ref` with cross-track real stem-separation residual / harmony / sigh
+    corruption, and `features_sustain_ref` with transient phrase-end sigh & dropout) using
+    strictly public corpus shards.
+    """
 
     def __init__(
         self,
@@ -374,12 +604,20 @@ class Stage2UnpairedRealDataset(Dataset):
         window_frames: int = 1000,
         identity_ratio: float = 0.25,
         seed: int = 123,
+        feature_dim: int = FEATURE_DIM,
+        residual_pool: PublicStemResidualPool | None = None,
     ) -> None:
         self.shards_dir = Path(shards_dir)
         self.window_frames = int(window_frames)
         self.identity_ratio = float(identity_ratio)
         self.rng = random.Random(seed)
+        self.feature_dim = int(feature_dim)
         self.files = sorted(self.shards_dir.glob("*.npz"))
+        self.residual_pool = (
+            residual_pool
+            if residual_pool is not None
+            else PublicStemResidualPool(self.shards_dir)
+        )
 
     def __len__(self) -> int:
         return len(self.files)
@@ -403,27 +641,107 @@ class Stage2UnpairedRealDataset(Dataset):
         log_rms = _crop_or_pad_1d(log_rms, start, self.window_frames)
         sib = _crop_or_pad_1d(sib, start, self.window_frames)
 
+        raw_f0_t = torch.from_numpy(raw_f0)
+        conf_t = torch.from_numpy(conf)
+        chroma_t = torch.from_numpy(chroma)
+        log_rms_t = torch.from_numpy(log_rms)
+        sib_t = torch.from_numpy(sib)
+
         feats = extract_features_100hz(
-            f0_hz=torch.from_numpy(raw_f0),
-            fcpe_conf=torch.from_numpy(conf),
-            bgm_chroma_12d=torch.from_numpy(chroma),
-            log_rms_norm=torch.from_numpy(log_rms),
-            sibilant_prob=torch.from_numpy(sib),
+            f0_hz=raw_f0_t,
+            fcpe_conf=conf_t,
+            bgm_chroma_12d=chroma_t,
+            log_rms_norm=log_rms_t,
+            sibilant_prob=sib_t,
             singer_p75_midi=p75,
+            feature_dim=self.feature_dim,
         )
         controls = torch.tensor(
             [1.0, self.rng.uniform(0.3, 1.0), self.rng.uniform(0.0, 1.0), self.rng.uniform(0.2, 1.0)],
             dtype=torch.float32,
         )
-        raw_midi_t = hz_to_midi(torch.from_numpy(raw_f0))
-        return {
+        raw_midi_t = hz_to_midi(raw_f0_t)
+        out: dict[str, torch.Tensor] = {
             "features": feats,
             "controls": controls,
             "voiced_mask": feats[:, IDX_VOICED_MASK],
             "raw_midi": raw_midi_t,
-            "bgm_chroma": torch.from_numpy(chroma),
+            "bgm_chroma": chroma_t,
             "is_identity": torch.tensor(1.0 if is_studio_clean else 0.0, dtype=torch.float32),
         }
+
+        if self.feature_dim == FEATURE_DIM_V12:
+            raw_midi_np = raw_midi_t.numpy().astype(np.float32)
+            # View B (Counterfactual corrupt reference): guaranteed non-unison cross-track stem
+            # residual, time-misaligned residual, or harmony-shifted residual.
+            corrupt_mode = self.rng.random()
+            if corrupt_mode < 0.50 and len(self.residual_pool) > 0:
+                crop = self.residual_pool.sample_crop(self.window_frames, self.rng)
+                if crop is not None:
+                    c_f0, c_conf, c_rms, c_sib = crop
+                else:
+                    c_f0, c_conf, c_rms, c_sib = raw_f0.copy(), conf.copy(), log_rms.copy(), sib.copy()
+                if self.rng.random() < 0.5:
+                    c_rms = np.clip(c_rms - self.rng.uniform(0.3, 0.8), -1.0, 1.0)
+                    c_sib = np.clip(c_sib + self.rng.uniform(0.15, 0.45), 0.0, 1.0)
+            elif corrupt_mode < 0.78:
+                # Harmony interval shift (+/- 3, 4, 5, 7 st)
+                h_st = float(self.rng.choice([-5, -3, 3, 4, 5, 7]))
+                c_m = np.where(raw_midi_np > 0.0, raw_midi_np + h_st, 0.0).astype(np.float32)
+                sh = self.rng.randint(-25, 25)
+                c_m = _shift_1d_np(c_m, sh, 0.0)
+                c_f0 = midi_to_hz(torch.from_numpy(c_m)).numpy().astype(np.float32)
+                c_conf = _shift_1d_np(conf, sh, 0.0)
+                c_rms = _shift_1d_np(log_rms, sh, -1.0)
+                c_sib = _shift_1d_np(sib, sh, 0.0)
+            else:
+                # Gross time shift (+/- 35..150 frames) + early phrase-end downward sighs
+                sh = self.rng.choice([-1, 1]) * self.rng.randint(35, 150)
+                c_m = _shift_1d_np(raw_midi_np, sh, 0.0)
+                c_conf = _shift_1d_np(conf, sh, 0.0)
+                c_rms = _shift_1d_np(log_rms, sh, -1.0)
+                c_sib = _shift_1d_np(sib, sh, 0.0)
+                c_m, c_conf, c_rms, c_sib = _inject_early_release_sighs(
+                    c_m, c_conf, c_rms, c_sib, self.rng, prob_per_span=0.80
+                )
+                c_f0 = midi_to_hz(torch.from_numpy(c_m)).numpy().astype(np.float32)
+
+            feats_corrupt = extract_features_100hz(
+                f0_hz=raw_f0_t,
+                fcpe_conf=conf_t,
+                bgm_chroma_12d=chroma_t,
+                log_rms_norm=log_rms_t,
+                sibilant_prob=sib_t,
+                ref_f0_hz=torch.from_numpy(c_f0),
+                ref_conf=torch.from_numpy(c_conf),
+                singer_p75_midi=p75,
+                ref_log_rms_norm=torch.from_numpy(c_rms),
+                ref_sibilant_prob=torch.from_numpy(c_sib),
+                feature_dim=FEATURE_DIM_V12,
+            )
+
+            # View C (Sustain stress): loosely aligned self-melody with injected early phrase-end sighs
+            s_m, s_conf, s_rms, s_sib = _inject_early_release_sighs(
+                raw_midi_np, conf, log_rms, sib, self.rng, prob_per_span=0.90
+            )
+            s_f0 = midi_to_hz(torch.from_numpy(s_m)).numpy().astype(np.float32)
+            feats_sustain = extract_features_100hz(
+                f0_hz=raw_f0_t,
+                fcpe_conf=conf_t,
+                bgm_chroma_12d=chroma_t,
+                log_rms_norm=log_rms_t,
+                sibilant_prob=sib_t,
+                ref_f0_hz=torch.from_numpy(s_f0),
+                ref_conf=torch.from_numpy(s_conf),
+                singer_p75_midi=p75,
+                ref_log_rms_norm=torch.from_numpy(s_rms),
+                ref_sibilant_prob=torch.from_numpy(s_sib),
+                feature_dim=FEATURE_DIM_V12,
+            )
+            out["features_corrupt_ref"] = feats_corrupt
+            out["features_sustain_ref"] = feats_sustain
+
+        return out
 
 
 def load_gtsinger_metadata(gtsinger_root: str | Path) -> list[dict[str, Any]]:

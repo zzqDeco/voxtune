@@ -1,0 +1,97 @@
+# VoxTune v1.2 Cold-Start configuration (100% public desim_v1 corpus, zero local user data)
+# - Identical causal 34-dim base trunk + 40-dim gate-free RefCrossAdapter trained from scratch
+# - Controlled apples-to-apples comparison against configs/voxtune_v1_2_warm.yaml
+schema_version: 1
+pack_id: pitch-voxtune
+model_version: "1.2.0-cold"
+
+audio:
+  sample_rate: 48000
+  hop_length: 480
+  frame_rate_hz: 100.0
+  window_frames: 1000
+  overlap_frames: 200
+  voicing_conf_threshold: 0.35
+  ref_conf_threshold: 0.0
+
+features:
+  dim: 40
+  controls_dim: 4
+  sibilant_low_hz: 3800.0
+  sibilant_high_hz: 16000.0
+  voice_low_hz: 110.0
+  voice_high_hz: 3200.0
+  chroma_bins: 12
+  chroma_ref_midi: 60.0
+  chroma_offsets: [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6]
+  vel_clamp_st: 2.0
+  acc_clamp_st: 2.0
+  ref_delta_scale_st: 3.0
+  ref_dropout_prob: 0.15
+
+model:
+  d_model: 192
+  n_convnext_blocks: 6
+  convnext_kernel_size: 7
+  convnext_dilations: [1, 2, 4, 8, 16, 1]
+  ffn_mult: 3
+  n_attn_blocks: 2
+  n_heads: 6
+  head_dim: 32
+  max_delta_cents: 300.0
+  sibilant_attenuation: 0.85
+  dropout: 0.05
+  factorized_head: true
+  soft_deadzone_cents: 4.5
+  residual_trim_max_cents: 35.0
+  causal_ref_adapter: true
+  ref_adapter_dim: 64
+  ref_max_refine_cents: 110.0
+
+training:
+  seed: 42
+  stage1_epochs: 45
+  stage2_epochs: 6
+  batch_size: 32
+  lr_stage1: 3.0e-4
+  lr_stage2: 1.2e-5
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  ema_decay: 0.997
+  amp: true
+  identity_ratio: 0.10
+  stage2_replay_weight: 1.2
+  guide_ref_aug_prob: 0.0
+  init_from_checkpoint: null
+  trunk_lr_mult: 1.0
+  deoracle_ref_prob: 0.75
+  stage1_loss:
+    huber_delta_cents: 15.0
+    vel_weight: 0.5
+    acc_weight: 0.25
+    vibrato_weight: 0.4
+    boundary_weight: 0.6
+    center_weight: 0.55
+    dc_weight: 0.60
+    boundary_pos_weight: 15.0
+    boundary_dice_weight: 0.50
+  stage2_loss:
+    chroma_weight: 1.0
+    micro_expr_weight: 0.4
+    idempotency_weight: 0.8
+    identity_harm_weight: 0.8
+    boundary_reg_weight: 0.5
+    ref_invariance_weight: 0.85
+    sustain_tv_weight: 0.65
+    sustain_vel_tau_st: 0.08
+
+eval:
+  intune_harm_gate_cents: 4.0
+  onset_tolerance_ms: 50.0
+  vibrato_low_hz: 4.0
+  vibrato_high_hz: 8.5
+
+export:
+  opset_version: 17
+  parity_atol: 5.0e-3
+  static_window_frames: 1000

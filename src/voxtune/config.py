@@ -58,6 +58,9 @@ class ModelConfig:
     factorized_head: bool = False
     soft_deadzone_cents: float = 4.5
     residual_trim_max_cents: float = 35.0
+    causal_ref_adapter: bool = False
+    ref_adapter_dim: int = 64
+    ref_max_refine_cents: float = 110.0
 
 
 @dataclass
@@ -80,6 +83,9 @@ class Stage2LossConfig:
     idempotency_weight: float = 0.8
     identity_harm_weight: float = 2.0
     boundary_reg_weight: float = 0.1
+    ref_invariance_weight: float = 0.0
+    sustain_tv_weight: float = 0.0
+    sustain_vel_tau_st: float = 0.08
 
 
 @dataclass
@@ -97,6 +103,9 @@ class TrainingConfig:
     identity_ratio: float = 0.25
     stage2_replay_weight: float = 0.5
     guide_ref_aug_prob: float = 0.0
+    init_from_checkpoint: str | None = None
+    trunk_lr_mult: float = 1.0
+    deoracle_ref_prob: float = 0.0
     stage1_loss: Stage1LossConfig = field(default_factory=Stage1LossConfig)
     stage2_loss: Stage2LossConfig = field(default_factory=Stage2LossConfig)
 
@@ -176,6 +185,9 @@ class VoxTuneConfig:
                 "sibilantAttenuation": self.model.sibilant_attenuation,
                 "factorizedHead": self.model.factorized_head,
                 "softDeadzoneCents": self.model.soft_deadzone_cents,
+                "causalRefAdapter": self.model.causal_ref_adapter,
+                "refAdapterDim": self.model.ref_adapter_dim,
+                "refMaxRefineCents": self.model.ref_max_refine_cents,
             },
             "io": {
                 "inputs": {

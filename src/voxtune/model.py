@@ -12,6 +12,8 @@ from voxtune.config import ModelConfig, VoxTuneConfig
 from voxtune.features import (
     CONTROLS_DIM,
     FEATURE_DIM,
+    FEATURE_DIM_V12,
+    IDX_REF_CONF,
     IDX_REGISTER_REL,
     IDX_SIBILANT_PROB,
     IDX_VOICED_MASK,
@@ -199,6 +201,71 @@ class RoPEMHABlock(nn.Module):
         return x
 
 
+class _RefConvBlock(nn.Module):
+    """Lightweight dilated depthwise-separable Conv1d residual block for RefCrossAdapter."""
+
+    def __init__(self, dim: int, kernel_size: int = 7, dilation: int = 1, dropout: float = 0.05) -> None:
+        super().__init__()
+        padding = ((kernel_size - 1) * dilation) // 2
+        self.dwconv = nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=padding, dilation=dilation, groups=dim)
+        self.norm = nn.LayerNorm(dim)
+        self.pw1 = nn.Linear(dim, dim * 2)
+        self.pw2 = nn.Linear(dim * 2, dim)
+        self.drop = nn.Dropout(dropout)
+        self.gamma = nn.Parameter(torch.full((dim,), 0.2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
+        h = self.norm(h)
+        h = self.pw2(self.drop(F.gelu(self.pw1(h))))
+        return x + self.drop(h) * self.gamma
+
+
+class RefCrossAdapter(nn.Module):
+    """Gate-free neural reference fusion head predicting soft trust gate g_ref and unison trim."""
+
+    def __init__(
+        self,
+        d_model: int,
+        ref_dim: int = 6,
+        controls_dim: int = CONTROLS_DIM,
+        adapter_dim: int = 64,
+        max_refine_cents: float = 110.0,
+        dropout: float = 0.05,
+    ) -> None:
+        super().__init__()
+        self.max_refine_cents = float(max_refine_cents)
+        self.in_proj = nn.Linear(d_model + ref_dim + controls_dim, adapter_dim)
+        self.in_norm = nn.LayerNorm(adapter_dim)
+        self.blocks = nn.ModuleList(
+            [
+                _RefConvBlock(adapter_dim, kernel_size=7, dilation=1, dropout=dropout),
+                _RefConvBlock(adapter_dim, kernel_size=7, dilation=4, dropout=dropout),
+            ]
+        )
+        self.out_norm = nn.LayerNorm(adapter_dim)
+        self.ref_gate_head = nn.Linear(adapter_dim, 1)
+        self.ref_delta_head = nn.Linear(adapter_dim, 1)
+
+        # Zero-init output heads so step-0 warm-start matches v1.1 no-ref trunk bit-for-bit.
+        nn.init.zeros_(self.ref_gate_head.weight)
+        nn.init.constant_(self.ref_gate_head.bias, -1.5)
+        nn.init.zeros_(self.ref_delta_head.weight)
+        nn.init.zeros_(self.ref_delta_head.bias)
+
+    def forward(
+        self, h_base: torch.Tensor, ref_feats: torch.Tensor, ctrl_seq: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z = torch.cat([h_base, ref_feats, ctrl_seq], dim=-1)
+        z = F.gelu(self.in_norm(self.in_proj(z)))
+        for blk in self.blocks:
+            z = blk(z)
+        z = self.out_norm(z)
+        g_ref = torch.sigmoid(self.ref_gate_head(z).squeeze(-1))
+        delta_ref = self.max_refine_cents * torch.tanh(self.ref_delta_head(z).squeeze(-1))
+        return g_ref, delta_ref
+
+
 class VoxTuneNet(nn.Module):
     """Expressive chord- and reference-aware pitch correction & note segmentation network.
 
@@ -232,6 +299,9 @@ class VoxTuneNet(nn.Module):
         factorized_head: bool = False,
         soft_deadzone_cents: float = 4.5,
         residual_trim_max_cents: float = 35.0,
+        causal_ref_adapter: bool = False,
+        ref_adapter_dim: int = 64,
+        ref_max_refine_cents: float = 110.0,
     ) -> None:
         super().__init__()
         if len(convnext_dilations) != n_convnext_blocks:
@@ -247,9 +317,19 @@ class VoxTuneNet(nn.Module):
         self.factorized_head = bool(factorized_head)
         self.soft_deadzone_cents = float(soft_deadzone_cents)
         self.residual_trim_max_cents = float(residual_trim_max_cents)
+        self.causal_ref_adapter = bool(causal_ref_adapter)
+        self.ref_adapter_dim = int(ref_adapter_dim)
+        self.ref_max_refine_cents = float(ref_max_refine_cents)
+
+        if self.causal_ref_adapter:
+            if in_features < 40:
+                raise ValueError(f"causal_ref_adapter requires in_features >= 40, got {in_features}")
+            self.trunk_in_features = 34
+        else:
+            self.trunk_in_features = in_features
 
         # Input projection includes control broadcast for immediate conditioning.
-        self.input_proj = nn.Linear(in_features + controls_dim, d_model)
+        self.input_proj = nn.Linear(self.trunk_in_features + controls_dim, d_model)
         self.input_norm = nn.LayerNorm(d_model)
 
         self.conv_blocks = nn.ModuleList(
@@ -297,16 +377,29 @@ class VoxTuneNet(nn.Module):
             self.register_buffer("vib_lp_kernel", _build_hann_lp_kernel(27), persistent=False)
             self.register_buffer("dc_lp_kernel", _build_hann_lp_kernel(55), persistent=False)
 
-    def forward_with_logits(
+        if self.causal_ref_adapter:
+            self.ref_adapter: RefCrossAdapter | None = RefCrossAdapter(
+                d_model=d_model,
+                ref_dim=in_features - self.trunk_in_features,
+                controls_dim=controls_dim,
+                adapter_dim=self.ref_adapter_dim,
+                max_refine_cents=self.ref_max_refine_cents,
+                dropout=dropout,
+            )
+        else:
+            self.ref_adapter = None
+
+    def forward_with_aux(
         self, features: torch.Tensor, controls: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run backbone and heads, returning raw pre-sigmoid `boundary_logits`."""
-        # features: [B, T, 36], controls: [B, 4]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run backbone and heads, returning `(delta_cents, boundary_logits, center_delta, ref_gate)`."""
+        # features: [B, T, D], controls: [B, 4]
         t = features.shape[1]
         ctrl_clamped = controls.clamp(0.0, 1.0)
         ctrl_seq = ctrl_clamped.unsqueeze(1).expand(-1, t, -1)
 
-        h = torch.cat([features, ctrl_seq], dim=-1)
+        trunk_feats = features[:, :, : self.trunk_in_features]
+        h = torch.cat([trunk_feats, ctrl_seq], dim=-1)
         h = self.input_norm(self.input_proj(h))
 
         for blk in self.conv_blocks:
@@ -320,11 +413,25 @@ class VoxTuneNet(nn.Module):
         pitch_amount = ctrl_clamped[:, 0:1]
 
         boundary_logits = self.boundary_head(h).squeeze(-1)
-        note_center_delta_cents = (
+        base_center_delta = (
             self.max_delta_cents
             * torch.tanh(self.center_head(h).squeeze(-1))
             * voiced_mask
         )
+
+        if self.ref_adapter is not None:
+            ref_feats = features[:, :, self.trunk_in_features :]
+            g_ref, delta_ref_c = self.ref_adapter(h, ref_feats, ctrl_seq)
+            has_ref = (features[:, :, IDX_REF_CONF] > 1e-4).to(h.dtype) * voiced_mask
+            note_center_delta_cents = (
+                (base_center_delta + has_ref * g_ref * delta_ref_c)
+                .clamp(-self.max_delta_cents, self.max_delta_cents)
+                * voiced_mask
+            )
+            ref_gate_out = g_ref * has_ref
+        else:
+            note_center_delta_cents = base_center_delta
+            ref_gate_out = torch.zeros_like(voiced_mask)
 
         if not self.factorized_head:
             delta_cents = (
@@ -334,7 +441,7 @@ class VoxTuneNet(nn.Module):
                 * voiced_mask
                 * (1.0 - self.sibilant_attenuation * sibilant_prob)
             )
-            return delta_cents, boundary_logits, note_center_delta_cents
+            return delta_cents, boundary_logits, note_center_delta_cents, ref_gate_out
 
         pitch_speed = ctrl_clamped[:, 1:2]
         high_support = ctrl_clamped[:, 2:3]
@@ -371,6 +478,15 @@ class VoxTuneNet(nn.Module):
             * voiced_mask
             * (1.0 - self.sibilant_attenuation * sibilant_prob)
         ).clamp(-self.max_delta_cents, self.max_delta_cents)
+        return delta_cents, boundary_logits, note_center_delta_cents, ref_gate_out
+
+    def forward_with_logits(
+        self, features: torch.Tensor, controls: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run backbone and heads, returning raw pre-sigmoid `boundary_logits`."""
+        delta_cents, boundary_logits, note_center_delta_cents, _ = self.forward_with_aux(
+            features, controls
+        )
         return delta_cents, boundary_logits, note_center_delta_cents
 
     def forward(
@@ -396,7 +512,7 @@ def build_model(cfg: VoxTuneConfig | ModelConfig | None = None) -> VoxTuneNet:
         max_seq_len = max(2048, cfg.audio.window_frames * 2)
     else:
         m = cfg
-        in_features = FEATURE_DIM
+        in_features = FEATURE_DIM_V12 if m.causal_ref_adapter else FEATURE_DIM
         controls_dim = CONTROLS_DIM
         max_seq_len = 2048
 
@@ -418,6 +534,9 @@ def build_model(cfg: VoxTuneConfig | ModelConfig | None = None) -> VoxTuneNet:
         factorized_head=m.factorized_head,
         soft_deadzone_cents=m.soft_deadzone_cents,
         residual_trim_max_cents=m.residual_trim_max_cents,
+        causal_ref_adapter=m.causal_ref_adapter,
+        ref_adapter_dim=m.ref_adapter_dim,
+        ref_max_refine_cents=m.ref_max_refine_cents,
     )
 
 
